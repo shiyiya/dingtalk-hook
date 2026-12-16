@@ -192,10 +192,55 @@ async function readState(path) {
   }
 }
 
+async function readSenderIdentityMap(namesPath) {
+  const map = new Map();
+  let text;
+  try {
+    text = await readFile(namesPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return map;
+    throw error;
+  }
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const entry = JSON.parse(trimmed);
+      if (!entry || typeof entry.senderId !== 'string') continue;
+      const current = map.get(entry.senderId) || { name: '', userId: '' };
+      if (typeof entry.name === 'string' && entry.name.trim()) current.name = entry.name.trim();
+      if (typeof entry.userId === 'string' && entry.userId.trim()) current.userId = entry.userId.trim();
+      map.set(entry.senderId, current);
+    } catch {
+      // 忽略尚未写完整的行
+    }
+  }
+  return map;
+}
+
+const senderIdentityCache = new Map();
+
+async function lookupSenderIdentity(namesPath, senderId, timeoutMs = 1500) {
+  if (!senderId || senderId === '0') return { name: '', userId: '' };
+  if (senderIdentityCache.has(senderId)) return senderIdentityCache.get(senderId);
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const map = await readSenderIdentityMap(namesPath);
+    const identity = map.get(senderId);
+    if (identity && identity.name && identity.userId) {
+      senderIdentityCache.set(senderId, identity);
+      return identity;
+    }
+    if (Date.now() >= deadline) return identity || { name: '', userId: '' };
+    await sleep(100);
+  }
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
     config: { type: 'string', default: resolve(workspace, 'config.jsonc') },
     events: { type: 'string', default: '/tmp/dt_monitor.events.jsonl' },
+    names: { type: 'string', default: '/tmp/dt_monitor.names.jsonl' },
     cid: { type: 'string', multiple: true },
     send: { type: 'boolean', default: false },
     once: { type: 'boolean', default: false },
@@ -310,7 +355,9 @@ async function main() {
     if (msg.isSelf === true && (!senderId || senderId === '0') && selfSenderIds.length) {
       senderId = selfSenderIds[0];
     }
-    const senderName = typeof msg.senderName === 'string' ? msg.senderName : '';
+    const identity = await lookupSenderIdentity(resolve(values.names), senderId);
+    let senderName = typeof msg.senderName === 'string' ? msg.senderName.trim() : '';
+    if (!senderName) senderName = identity.name;
 
     seenAccepted.add(key);
     const createdAt = Number(msg.createdAtMsec);
@@ -329,6 +376,7 @@ async function main() {
       content: contentText,
       sender: senderName || senderId,
       senderId,
+      senderUserId: identity.userId || '',
       occurredAt,
       conversationTitle: title,
       hasImage: hasImages,
@@ -446,6 +494,15 @@ async function main() {
         };
       }
       console.log(JSON.stringify(draftLog));
+
+      if (!updateCommand && !draftLog.supported) {
+        console.log(JSON.stringify({
+          type: 'send_skipped', cid, messageId: message.messageId,
+          reason: '没有找到知识库依据，不回复',
+        }));
+        if (values.once) stopRequested = true;
+        return;
+      }
 
       if (values.send) {
         const target = replyTargets.get(cid);

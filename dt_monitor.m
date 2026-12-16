@@ -411,8 +411,129 @@ static NSString *extract_message_text(id msg) {
     return nil;
 }
 
+static FILE *g_names = NULL;
+static NSMutableDictionary<NSString *, NSString *> *g_sender_names = nil;
+static NSMutableDictionary<NSString *, NSString *> *g_sender_userids = nil;
+static NSMutableSet<NSString *> *g_sender_pending = nil;
+static pthread_mutex_t g_name_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void write_sender_identity(NSString *senderId, NSString *key, NSString *value) {
+    if (!senderId.length || !key.length || !value.length) return;
+    if (!g_names) {
+        const char *env = getenv("DT_MONITOR_NAMES");
+        const char *path = (env && env[0]) ? env : "/tmp/dt_monitor.names.jsonl";
+        g_names = fopen(path, "a");
+        if (!g_names) return;
+    }
+    NSDictionary *entry = @{
+        @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0)),
+        @"senderId": senderId,
+        key: value,
+    };
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
+    if (!data) return;
+    pthread_mutex_lock(&g_lock);
+    fwrite(data.bytes, 1, data.length, g_names);
+    fputc('\n', g_names);
+    fflush(g_names);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static NSString *sender_dingtalk_id_from_contact(NSString *senderId) {
+    Class csc = NSClassFromString(@"DTMojoContactService");
+    SEL sharedSel = NSSelectorFromString(@"sharedService");
+    SEL profileSel = NSSelectorFromString(@"getUserProfileWithId:");
+    if (!csc || !class_getClassMethod(csc, sharedSel) || !class_getInstanceMethod(csc, profileSel)) return nil;
+    @try {
+        id svc = ((id (*)(id, SEL))objc_msgSend)((id)csc, sharedSel);
+        if (!svc) return nil;
+        long long uidNum = [senderId longLongValue];
+        if (uidNum <= 0) return nil;
+        id profile = ((id (*)(id, SEL, long long))objc_msgSend)(svc, profileSel, uidNum);
+        if (!profile) return nil;
+        Ivar iv = class_getInstanceVariable([profile class], "_dingTalkId");
+        if (!iv) return nil;
+        id value = object_getIvar(profile, iv);
+        if (![value isKindOfClass:[NSString class]]) return nil;
+        NSString *dingTalkId = [(NSString *)value stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        return dingTalkId.length ? dingTalkId : nil;
+    } @catch (NSException *ex) {
+        log_line(@"[identity] profile lookup failed uid=%@ reason=%@", senderId, ex.reason ?: @"?");
+        return nil;
+    }
+}
+
+static void clear_pending_sender(NSString *senderId) {
+    pthread_mutex_lock(&g_name_lock);
+    [g_sender_pending removeObject:senderId];
+    pthread_mutex_unlock(&g_name_lock);
+}
+
+static void resolve_sender_name_async(NSString *senderId) {
+    if (!senderId.length || [senderId isEqualToString:@"0"]) return;
+    pthread_mutex_lock(&g_name_lock);
+    if (!g_sender_names) g_sender_names = [NSMutableDictionary dictionary];
+    if (!g_sender_userids) g_sender_userids = [NSMutableDictionary dictionary];
+    if (!g_sender_pending) g_sender_pending = [NSMutableSet set];
+    BOOL pending = [g_sender_pending containsObject:senderId];
+    BOOL needName = g_sender_names[senderId] == nil;
+    BOOL needUserId = g_sender_userids[senderId] == nil;
+    if (!pending && (needName || needUserId)) [g_sender_pending addObject:senderId];
+    pthread_mutex_unlock(&g_name_lock);
+    if (pending || (!needName && !needUserId)) return;
+
+    NSString *uid = [senderId copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            if (needUserId) {
+                NSString *dingTalkId = sender_dingtalk_id_from_contact(uid);
+                if (dingTalkId.length) {
+                    write_sender_identity(uid, @"userId", dingTalkId);
+                    pthread_mutex_lock(&g_name_lock);
+                    g_sender_userids[uid] = dingTalkId;
+                    pthread_mutex_unlock(&g_name_lock);
+                }
+            }
+            if (!needName) {
+                clear_pending_sender(uid);
+                return;
+            }
+            Class dc = NSClassFromString(@"DTNameCenter");
+            SEL sel = NSSelectorFromString(@"displayNameWithUid:complection:");
+            if (!dc || !class_getClassMethod(dc, sel)) {
+                clear_pending_sender(uid);
+                return;
+            }
+            void (^cb)(id, id) = [^(id display, id user) {
+                @autoreleasepool {
+                    NSString *name = [display isKindOfClass:[NSString class]] ? (NSString *)display : nil;
+                    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (name.length) {
+                        write_sender_identity(uid, @"name", name);
+                        pthread_mutex_lock(&g_name_lock);
+                        g_sender_names[uid] = name;
+                        [g_sender_pending removeObject:uid];
+                        pthread_mutex_unlock(&g_name_lock);
+                    } else {
+                        clear_pending_sender(uid);
+                    }
+                }
+            } copy];
+            @try {
+                ((void (*)(id, SEL, id, id))objc_msgSend)((id)dc, sel, uid, cb);
+            } @catch (NSException *ex) {
+                log_line(@"[name] lookup failed uid=%@ reason=%@", uid, ex.reason ?: @"?");
+                clear_pending_sender(uid);
+            }
+        }
+    });
+}
+
 static NSDictionary *event_message_dict(id msg) {
     if (!msg) return nil;
+    resolve_sender_name_async(prop_string(msg, "senderId"));
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     NSString *cls = NSStringFromClass([msg class]);
     if (cls) d[@"cls"] = cls;
@@ -713,6 +834,7 @@ static void try_install_hooks(void) {
         });
     }
 }
+
 
 __attribute__((constructor))
 static void dt_monitor_init(void) {

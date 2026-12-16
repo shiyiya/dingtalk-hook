@@ -813,8 +813,12 @@ export async function submitReply(message, text, config, state, path, signal, re
   const question = rawQuestion.length > 800 ? `${rawQuestion.slice(0, 797)}...` : rawQuestion;
   const senderLabel = typeof message.sender === 'string'
     ? message.sender.replace(/\s+/gu, ' ').trim().slice(0, 100) : '';
-  const mention = senderLabel ? `@${senderLabel}\n\n` : '';
+  const senderUserId = typeof message.senderUserId === 'string' ? message.senderUserId.trim() : '';
+  const mentionId = senderUserId && /^[A-Za-z0-9_.@-]+$/.test(senderUserId) ? senderUserId : '';
+  const mention = mentionId ? `@${mentionId}\n\n` : (senderLabel ? `@${senderLabel}\n\n` : '');
   const content = validateReply(`${mention}问题：${question}\n\n--------------------\n\n${text}`);
+  const payload = { msgtype: 'text', text: { content } };
+  if (mentionId) payload.at = { atUserIds: [mentionId], isAtAll: false };
   const key = messageKey(message, config);
   if (Object.hasOwn(state, key)) return { status: 'duplicate', key };
   if (signal?.aborted) throw signal.reason;
@@ -834,9 +838,7 @@ export async function submitReply(message, text, config, state, path, signal, re
     const response = await request(url, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        msgtype: 'text', text: { content },
-      }),
+      body: JSON.stringify(payload),
       signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
     if (!response.ok) throw new Error(`机器人 HTTP ${response.status}，保留 pending 状态`);
