@@ -5,7 +5,7 @@
 - `hook_original.py`：可回滚地注入原客户端包（`--apply` / `--restore` / `--status`），已在临时克隆副本验证注入和恢复。
 - `ORIGINAL_HOOK_REPORT.md`：直接 hook 原客户端的尝试记录、AMFI 拒绝证据与可行方案。
 - `dt_monitor.m` / `dt_monitor.dylib`：监听注入库，只读观察并写日志和结构化事件（`DT_MONITOR_EVENTS`，默认 `/tmp/dt_monitor.events.jsonl`），不修改参数。
-- `listen_at_hook.mjs` / `config.jsonc` / `knowledge.mjs`：读取结构化事件，筛选指定群内 @ 消息，使用本项目内置的知识库检索与 `qodercli` 问答逻辑生成回复；加 `--send` 才通过统一 `config.jsonc` 配置的群机器人 webhook 回复，不使用 `dws`；群机器人回复不附带 @ 提醒。`config.jsonc` 统一保存监听群、回复群、知识库与 webhook 配置；`knowledge.md`、`.message-state.json` 均在 `dingtalk-hook` 目录内，不依赖外部项目。
+- `listen_at_hook.mjs` / `config.jsonc` / `knowledge.mjs` / `image_support.mjs`：读取结构化事件，筛选指定群内 @ 消息（支持图片消息），使用本项目内置的知识库检索与 `qodercli` 问答逻辑生成回复；加 `--send` 才通过统一 `config.jsonc` 配置的群机器人 webhook 回复，不使用 `dws`；群机器人回复不附带 @ 提醒。`config.jsonc` 统一保存监听群、回复群、知识库与 webhook 配置；`knowledge.md`、`.message-state.json` 均在 `dingtalk-hook` 目录内，不依赖外部项目。
 - `run_reply.py`：一键启动器，自动启动监控副本（等 `[ready]` 后）再启动回复监听，默认自动回复；`--draft` 只生成草稿；Ctrl-C 一起停止并清理。启动前会检查已有监控/监听进程，避免覆盖运行中的副本。
 - `hook_dingtalk.js`：Frida 只读 Hook 脚本（仅观察参数，不修改调用）。
 - `run_hooks.py`：Frida 启动器，自动拼接 ObjC bridge 并附加到指定 PID。
@@ -84,6 +84,7 @@ python3 run_reply.py --draft  # 只生成草稿，不发送
 4. 仅生成草稿（不发送）：`node listen_at_hook.mjs --cid <群cid>`；确认草稿内容正常后，用 `node listen_at_hook.mjs --cid <群cid> --send` 自动回复。`replyTargets` 为数组，每项包含 `cid`、`webhookToken`、`webhookSecret`；每个群需要各自的群机器人 webhook（token 绑定单个群），可配置多个群。
 5. 常用选项：`--once` 处理一条后退出；`--from-start` 从事件文件开头读取；`--filter-only` 只筛选不调用 qodercli；`--config <路径>` 指定统一配置文件（默认 `config.jsonc`）。配置 `onlyLogMatched: true` 时终端日志只显示命中 `listenCids` 的事件。`config.jsonc` 包含密钥，已加入 `.gitignore`。
 6. 知识库更新：白名单 `knowledgeUpdateAllowIds` / `knowledgeUpdateAllowNames` 命中任一即可发送包含“更新知识库”的群消息，系统调用 qodercli 分析消息内容并更新本地 `knowledge.md`（保留 source-id 与格式），回复中显示更新摘要；两者都留空时禁止更新。
+7. 图片识别：hook 在 `messageContent` 中额外提取图片元数据（`filePath`、`url`、`mediaId`、`authMediaId`、`fileName`、`fileType`、宽高、加密图片字段、`attachments` 等，不输出原始图片数据）。钉钉富文本图片消息实际为 `DTMesssageContentCustomImp`（`contentType=3100`），`image_support.mjs` 会解析 `attachments[].extension.payload` / `payloadV2` 中的图片 `mediaId`/`authMediaId` 与宽高。取图顺序：本地 `filePath` → `resource_cache`/`image_res_cache` 的 mediaId MD5 缓存 → `ImageFiles` 中按 mediaId 命名的文件 → 消息时间前后 5 秒内新生成的 `ImageFiles`/`resource_cache/Temp` 图片（要求宽高与消息声明一致）；必要时下载图片直链。校验文件大小（≤20MB）和图片魔数后复制到临时目录，通过 qodercli `--attachment` 交给 Qoder AI 识别（不需要额外 OCR 小工具）。识别文本用于知识库检索和“更新知识库”材料，问答和知识库更新调用也会附带图片；临时图片处理完即清理，`--filter-only` 不下载、不调用模型。图片消息没有正文时按 `[图片]` 处理，仍需满足群与 @ 过滤条件；图片识别结果只作为知识库检索和问答的输入，回答必须引用知识库证据，不会脱离知识库单独做识图描述，知识库无相关依据时返回未找到依据。
 
 ## 使用方式
 1. 使用允许调试的测试构建/签名包启动客户端，记录 PID。

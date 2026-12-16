@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { readFile, stat, open, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import * as bot from './knowledge.mjs';
+import * as imageSupport from './image_support.mjs';
 
 const workspace = dirname(fileURLToPath(import.meta.url));
 
@@ -200,8 +201,13 @@ async function main() {
     const eventTitle = event.conversation && (event.conversation.title || event.conversation.displayTitle);
     if (eventTitle) titleByCid.set(cid, String(eventTitle));
     const title = titleByCid.get(cid) || (typeof eventTitle === 'string' ? eventTitle : '');
-    const text = messageText(msg);
-    if (!text) return;
+    const imageInfos = imageSupport.extractImageInfos(msg);
+    const hasImages = imageInfos.length > 0;
+    const customTitle = hasImages && typeof msg.extension?.biz_custom_title === 'string'
+      ? msg.extension.biz_custom_title : '';
+    const rawText = messageText(msg) || customTitle;
+    const text = rawText || (hasImages ? '[图片]' : '');
+    if (!text && !hasImages) return;
 
     const key = eventMessageKey(cid, msg, text);
     if (ignored.has(key) || seenAccepted.has(key)) return;
@@ -217,7 +223,7 @@ async function main() {
       return;
     }
 
-    if (looksLikeGeneratedReply(text) || sentTexts.some(t => text.includes(t))) {
+    if (looksLikeGeneratedReply(rawText) || sentTexts.some(t => text.includes(t))) {
       ignored.add(key);
       return;
     }
@@ -236,14 +242,22 @@ async function main() {
     const createdAt = Number(msg.createdAtMsec);
     const occurredAt = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number(event.ts) || Date.now());
     const messageId = key.split('\u0000')[1];
+    let contentText = rawText;
+    if (hasImages) {
+      if (!contentText) contentText = '[图片]';
+      else if (!/\[图片(?:消息)?\]/u.test(contentText)) contentText = `${contentText} [图片]`;
+    } else if (!contentText) {
+      contentText = text;
+    }
     const message = {
       conversationId: cid,
       messageId,
-      content: text,
+      content: contentText,
       sender: senderName || senderId,
       senderId,
       occurredAt,
       conversationTitle: title,
+      hasImage: hasImages,
       raw: msg,
     };
     const effectiveConfig = {
@@ -266,84 +280,125 @@ async function main() {
     console.log(JSON.stringify({
       type: 'message_accepted', cid, title, messageId: message.messageId,
       sender: message.sender, question,
+      ...(hasImages ? { imageCount: imageInfos.length } : {}),
       atOpenIds: mentionEntries(msg.atOpenIds),
     }));
 
     const updateCommand = bot.parseKnowledgeUpdateCommand(question);
-
     if (values['filter-only']) {
       if (values.once) stopRequested = true;
       return;
     }
 
-    let reply;
-    let draftLog;
-    if (updateCommand) {
-      let result;
-      if (!bot.canUpdateKnowledge(message, effectiveConfig)) {
-        reply = '无更新知识库权限，请联系管理员将你的钉钉发送者 ID 或昵称加入白名单。';
-        result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowIds/knowledgeUpdateAllowNames 白名单' };
-      } else if (!updateCommand.material) {
-        reply = '请在“更新知识库”后提供需要更新的内容。';
-        result = { updated: false, reason: '缺少更新内容' };
-      } else {
+    let imageResult = { paths: [], errors: [], cleanup: async () => {} };
+    let imageText = '';
+    let imageDescription = '';
+    if (hasImages) {
+      try {
+        imageResult = await imageSupport.resolveImages(imageInfos, controller.signal, { anchorMs: occurredAt });
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        imageResult.errors.push(String(error?.message ?? error).slice(0, 200));
+      }
+      for (const err of imageResult.errors) {
+        console.error(`图片读取失败：${bot.redactLog(err, effectiveConfig).slice(0, 300)}`);
+      }
+      if (imageResult.paths.length) {
         try {
-          result = await bot.updateKnowledge(updateCommand.material, effectiveConfig, controller.signal);
+          const recognized = await bot.describeImages(imageResult.paths, effectiveConfig, controller.signal);
+          imageText = [recognized.description, recognized.text].filter(Boolean).join('\n');
+          imageDescription = recognized.description;
         } catch (error) {
           if (controller.signal.aborted) throw error;
-          console.error(`知识库更新失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 500)}`);
-          result = { updated: false, reason: '处理失败，请稍后重试或查看监听日志' };
+          console.error(`图片识别失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 300)}`);
         }
-        reply = result.updated
-          ? `知识库已更新《${result.title}》：${result.summary}`
-          : `未更新知识库：${result.reason}`;
+        console.log(JSON.stringify({
+          type: 'image_resolved', cid, messageId: message.messageId,
+          count: imageResult.paths.length, recognized: !!imageText,
+        }));
       }
-      bot.validateReply(reply);
-      console.log(JSON.stringify({
-        type: 'knowledge_update', cid, messageId: message.messageId, sender: message.sender, ...result,
-      }));
-      draftLog = {
-        type: 'draft', kind: 'knowledge_update', cid, title, messageId: message.messageId,
-        sender: message.sender, question, supported: !!result.updated,
-        sourceIds: result.sourceId ? [result.sourceId] : [], answer: reply, text: reply, update: result,
-      };
-    } else {
-      const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
-      const draft = await bot.answerQuestion(question, documents, effectiveConfig, controller.signal);
-      reply = bot.replyText(draft, documents);
-      draftLog = {
-        type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
-        question, ...draft, text: reply,
-      };
     }
-    console.log(JSON.stringify(draftLog));
 
-    if (values.send) {
-      const target = replyTargets.get(cid);
-      if (target) {
-        if (!state) state = await readState(statePath);
-        const sendConfig = {
-          ...effectiveConfig,
-          replyConversationId: cid,
-          webhookToken: target.webhookToken,
-          webhookSecret: target.webhookSecret,
+    try {
+      let reply;
+      let draftLog;
+      if (updateCommand) {
+        let result;
+        let material = updateCommand.material;
+        if (imageText) material = material ? `${material}\n\n[图片识别内容]\n${imageText}` : `[图片识别内容]\n${imageText}`;
+        const hasMaterial = !!material.trim() || imageResult.paths.length > 0;
+        if (!bot.canUpdateKnowledge(message, effectiveConfig)) {
+          reply = '无更新知识库权限，请联系管理员将你的钉钉发送者 ID 或昵称加入白名单。';
+          result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowIds/knowledgeUpdateAllowNames 白名单' };
+        } else if (!hasMaterial) {
+          reply = '请在“更新知识库”后提供需要更新的内容。';
+          result = { updated: false, reason: '缺少更新内容' };
+        } else {
+          try {
+            const updateMaterial = material.trim() || '请根据附带图片中的内容更新知识库。';
+            result = await bot.updateKnowledge(updateMaterial, effectiveConfig, controller.signal, undefined, imageResult.paths);
+          } catch (error) {
+            if (controller.signal.aborted) throw error;
+            console.error(`知识库更新失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 500)}`);
+            result = { updated: false, reason: '处理失败，请稍后重试或查看监听日志' };
+          }
+          reply = result.updated
+            ? `知识库已更新《${result.title}》：${result.summary}`
+            : `未更新知识库：${result.reason}`;
+        }
+        bot.validateReply(reply);
+        console.log(JSON.stringify({
+          type: 'knowledge_update', cid, messageId: message.messageId, sender: message.sender,
+          ...(hasImages ? { imageCount: imageResult.paths.length } : {}), ...result,
+        }));
+        draftLog = {
+          type: 'draft', kind: 'knowledge_update', cid, title, messageId: message.messageId,
+          sender: message.sender, question, supported: !!result.updated,
+          sourceIds: result.sourceId ? [result.sourceId] : [], answer: reply, text: reply, update: result,
         };
-        const sent = await bot.submitReply(
-          message, reply, sendConfig, state, statePath, controller.signal, fetch,
-        );
-        sentTexts.push(reply);
-        if (sentTexts.length > 30) sentTexts.shift();
-        console.log(JSON.stringify({
-          type: 'send_submitted', cid, messageId: message.messageId, status: sent.status,
-        }));
       } else {
-        console.log(JSON.stringify({
-          type: 'send_skipped', messageId: message.messageId,
-          reason: `消息所在群 cid=${cid} 不在 replyTargets 中`,
-        }));
+        const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
+        const draft = await bot.answerQuestion(
+          question, documents, effectiveConfig, controller.signal, undefined, imageResult.paths, imageText,
+        );
+        reply = bot.replyText(draft, documents);
+        draftLog = {
+          type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
+          ...(hasImages ? { imageCount: imageResult.paths.length, imageDescription } : {}),
+          question, ...draft, text: reply,
+        };
       }
+      console.log(JSON.stringify(draftLog));
+
+      if (values.send) {
+        const target = replyTargets.get(cid);
+        if (target) {
+          if (!state) state = await readState(statePath);
+          const sendConfig = {
+            ...effectiveConfig,
+            replyConversationId: cid,
+            webhookToken: target.webhookToken,
+            webhookSecret: target.webhookSecret,
+          };
+          const sent = await bot.submitReply(
+            message, reply, sendConfig, state, statePath, controller.signal, fetch,
+          );
+          sentTexts.push(reply);
+          if (sentTexts.length > 30) sentTexts.shift();
+          console.log(JSON.stringify({
+            type: 'send_submitted', cid, messageId: message.messageId, status: sent.status,
+          }));
+        } else {
+          console.log(JSON.stringify({
+            type: 'send_skipped', messageId: message.messageId,
+            reason: `消息所在群 cid=${cid} 不在 replyTargets 中`,
+          }));
+        }
+      }
+      if (values.once) stopRequested = true;
+    } finally {
+      await imageResult.cleanup();
     }
-    if (values.once) stopRequested = true;
   }
 
   async function handleLine(line) {

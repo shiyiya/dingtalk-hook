@@ -170,17 +170,61 @@ static id json_safe_value(id v, NSUInteger depth) {
     return clip([v description], 1000) ?: @"";
 }
 
+static NSArray *custom_attachments_from_content(id mc) {
+    id value = prop_obj(mc, "attachments");
+    if (![value isKindOfClass:[NSArray class]]) return nil;
+    NSArray *items = (NSArray *)value;
+    NSMutableArray *out = [NSMutableArray array];
+    NSUInteger limit = MIN(items.count, (NSUInteger)8);
+    NSArray<NSString *> *keys = @[@"url", @"pictureUrl", @"filePath", @"fileName", @"mediaId",
+                                  @"authMediaId", @"fileType", @"type", @"size", @"isPreload",
+                                  @"extension"];
+    for (NSUInteger i = 0; i < limit; i++) {
+        id item = items[i];
+        if (!item) continue;
+        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+        NSString *itemCls = NSStringFromClass([item class]);
+        if (itemCls) entry[@"cls"] = itemCls;
+        for (NSString *key in keys) {
+            id v = prop_obj(item, key.UTF8String);
+            if (!v) continue;
+            id safe = json_safe_value(v, 1);
+            if ([safe isKindOfClass:[NSString class]] && [(NSString *)safe length] > 4096) {
+                safe = [[(NSString *)safe substringToIndex:4096] stringByAppendingString:@"..."];
+            }
+            entry[key] = safe;
+        }
+        if (entry.count > 1) [out addObject:entry];
+    }
+    return out.count ? out : nil;
+}
+
 static NSDictionary *message_content_dict(id mc) {
     if (!mc) return nil;
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     NSString *cls = NSStringFromClass([mc class]);
     if (cls) d[@"cls"] = cls;
     NSArray<NSString *> *keys = @[@"contentType", @"text", @"content", @"displayText",
-                                  @"markdown", @"title", @"summary", @"templateId", @"templateData"];
+                                  @"markdown", @"title", @"summary", @"templateId", @"templateData",
+                                  @"filePath", @"url", @"mediaId", @"authMediaId", @"fileName",
+                                  @"fileType", @"pictureType", @"pictureFileType", @"width", @"height",
+                                  @"orientation", @"isEmotion", @"fileId", @"isEncrypt", @"spaceId",
+                                  @"appId", @"fileSize", @"size", @"hash", @"orgId", @"priority",
+                                  @"picType", @"extension", @"downloadStatus", @"uploadStatus"];
     for (NSString *key in keys) {
         id v = prop_obj(mc, key.UTF8String);
-        if (v) d[key] = json_safe_value(v, 0);
+        if (!v) continue;
+        id safe = json_safe_value(v, 0);
+        if ([safe isKindOfClass:[NSString class]] && [(NSString *)safe length] > 4096) {
+            safe = [[(NSString *)safe substringToIndex:4096] stringByAppendingString:@"..."];
+        }
+        d[key] = safe;
     }
+    NSArray *attachments = custom_attachments_from_content(mc);
+    if (attachments) d[@"attachments"] = attachments;
+    // 图片原始数据可能很大，只记录长度，避免事件 JSONL 膨胀。
+    NSString *pictureData = prop_string(mc, "pictureData");
+    if (pictureData.length > 0) d[@"pictureDataLength"] = @(pictureData.length);
     return d;
 }
 
