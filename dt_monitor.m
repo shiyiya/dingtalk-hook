@@ -17,6 +17,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void log_line(NSString *fmt, ...);
 static NSString *clip(NSString *s, NSUInteger max);
+static id prop_obj(id obj, const char *name);
 static NSString *prop_string(id obj, const char *name);
 
 static FILE *g_images = NULL;
@@ -91,6 +92,7 @@ static void scan_image_value(id v, NSMutableArray<NSString *> *auths, NSMutableA
         NSDictionary *dict = (NSDictionary *)v;
         for (id k in dict) {
             NSString *key = [k isKindOfClass:[NSString class]] ? (NSString *)k : [k description];
+            if ([key isEqualToString:@"biz_custom_media_id"]) continue;
             id val = dict[k];
             if ([key.lowercaseString containsString:@"authmedia"] && [val isKindOfClass:[NSString class]]) {
                 NSString *s = [(NSString *)val stringByTrimmingCharactersInSet:
@@ -259,6 +261,13 @@ static void schedule_active_image_downloads(NSDictionary *eventDict, id msg) {
     NSMutableArray<NSString *> *auths = [NSMutableArray array];
     NSMutableArray<NSString *> *mediaIds = [NSMutableArray array];
     scan_image_value(eventDict, auths, mediaIds, 0);
+    if (!mediaIds.count) {
+        id ext = prop_obj(msg, "extension");
+        if ([ext isKindOfClass:[NSDictionary class]]) {
+            NSString *bizMediaId = prop_string((NSDictionary *)ext, "biz_custom_media_id");
+            if (bizMediaId.length) image_add_unique(mediaIds, bizMediaId);
+        }
+    }
     if (!auths.count && !mediaIds.count) return;
     NSString *cid = prop_string(msg, "conversationId") ?: @"";
     NSString *midStr = prop_string(msg, "messageId") ?: @"0";

@@ -61,11 +61,22 @@ function candidateFromObject(source, extra = {}) {
   if (url && !/^https?:\/\//iu.test(url) && !/^file:\/\//iu.test(url)) {
     if (url.startsWith('/')) {
       if (!filePath) filePath = url;
-    } else if (url.startsWith('$') || url.startsWith('@')) {
+    } else if (url.startsWith('$')) {
+      // 钉钉媒体鉴权 ID 只作为 authMediaId，避免和实际 mediaId 混用导致映射匹配失败。
       if (!authMediaId) authMediaId = url;
+    } else if (url.startsWith('@')) {
       if (!mediaId) mediaId = url;
     }
     url = '';
+  }
+  // 部分富文本 payload 把带鉴权前缀的 $xxx 放在 mediaId 字段中，需归位为 authMediaId，避免与映射记录里的 mediaId 不匹配。
+  if (mediaId.startsWith('$')) {
+    if (!authMediaId) authMediaId = mediaId;
+    mediaId = '';
+  }
+  if (authMediaId.startsWith('@')) {
+    if (!mediaId) mediaId = authMediaId;
+    authMediaId = '';
   }
   const rawPath = stringField(source.path);
   if (!filePath && rawPath && !/^dtloc:/iu.test(rawPath)) {
@@ -171,6 +182,8 @@ function imageInfosFromSource(source, cls) {
 }
 
 function withRelatedMediaIds(infos, msg) {
+  // payloadV2 已给出明确 mediaId/authMediaId 时，extension.biz_custom_media_id 可能残留为旧值，不能混入匹配键。
+  if (infos.some(info => info.mediaId || info.authMediaId)) return infos;
   const relatedMediaIds = [stringField(msg?.extension?.biz_custom_media_id)].filter(Boolean);
   if (!relatedMediaIds.length) return infos;
   return infos.map(info => ({ ...info, relatedMediaIds }));
@@ -542,7 +555,11 @@ async function findActiveDownloadedImage(info, imagesPath, signal, messageId) {
         continue;
       }
       if (!record || typeof record !== 'object') continue;
-      const recordKeys = [record.mediaId, record.authMediaId].map(stringField).filter(Boolean);
+      const recordMediaId = stringField(record.mediaId);
+      const recordAuthMediaId = stringField(record.authMediaId);
+      if (info.authMediaId && recordAuthMediaId && info.authMediaId !== recordAuthMediaId) continue;
+      if (info.mediaId && recordMediaId && info.mediaId !== recordMediaId) continue;
+      const recordKeys = [recordMediaId, recordAuthMediaId].filter(Boolean);
       const keyMatched = recordKeys.some(key => keysSet.has(key));
       const messageMatched = expectedMessageId && String(record.messageId ?? '') === expectedMessageId;
       if (!keyMatched && !(messageMatched && !keysSet.size)) continue;
