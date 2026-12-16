@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -24,6 +25,10 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_APP = "/Applications/PingDing.app"
 COPY_APP = "/tmp/PingDingMonitor.app"
 DYLIB_NAME = "dt_monitor.dylib"
+
+
+def _raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt
 
 
 def run(cmd, check=True):
@@ -96,6 +101,99 @@ def patch_arm64_load_dylib(exe_path, dylib_name):
     struct.pack_into("<I", data, slice_off + 20, sizeofcmds + cmdsize)
     Path(exe_path).write_bytes(data)
     print(f"[*] 已写入包内加载命令 {name[:-1].decode()} (cmdsize={cmdsize})", flush=True)
+
+
+def stop_previous_run(assume_yes=False):
+    """停止上一次独立运行的监控进程与副本，避免重复启动占用同一副本路径。
+
+    仅匹配真正的 Python/DingTalk 进程并排除自身与祖先进程，避免误杀 shell。
+    """
+    marker = str(Path(COPY_APP) / "Contents/MacOS/DingTalk")
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    rows = []
+    ppids = {}
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        pid_s, _, rest = line.partition(" ")
+        ppid_s, _, cmd = rest.strip().partition(" ")
+        if not pid_s.isdigit():
+            continue
+        pid = int(pid_s)
+        ppid = int(ppid_s) if ppid_s.isdigit() else 0
+        rows.append((pid, cmd.strip()))
+        ppids[pid] = ppid
+    excluded = set()
+    cur = os.getpid()
+    while cur:
+        excluded.add(cur)
+        cur = ppids.get(cur, 0)
+    pids = []
+    for pid, cmd in rows:
+        if pid in excluded:
+            continue
+        parts = cmd.split()
+        if len(parts) < 2:
+            continue
+        exe = os.path.basename(parts[0])
+        script = os.path.basename(parts[1]) if not parts[1].startswith("-") else ""
+        if exe in {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}:
+            continue
+        is_monitor = (exe.startswith("python") or exe == "Python") and script == "run_monitor.py"
+        is_copy = exe == "DingTalk" and marker in cmd
+        if is_monitor or is_copy:
+            pids.append(pid)
+            print(f"[*] 上一次运行: pid={pid}: {cmd}", flush=True)
+    if pids and not assume_yes:
+        try:
+            answer = input("按 y 结束上一次运行并继续启动，其他输入取消: ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+            print(flush=True)
+        if answer.strip().lower() not in ("y", "yes"):
+            print("[*] 未按 y，保留上一次运行，已取消启动。", flush=True)
+            return False
+    roots = []
+    for pid in pids:
+        cur = ppids.get(pid, 0)
+        has_target_ancestor = False
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in set(pids):
+                has_target_ancestor = True
+                break
+            cur = ppids.get(cur, 0)
+        if not has_target_ancestor:
+            roots.append(pid)
+    for pid in roots:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.time() + 8.0
+    alive = pids
+    while alive and time.time() < deadline:
+        alive = []
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+                alive.append(pid)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                alive.append(pid)
+        if alive:
+            time.sleep(0.1)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if pids:
+        shutil.rmtree(COPY_APP, ignore_errors=True)
+    return True
 
 
 def original_pids(app_path):
@@ -227,6 +325,7 @@ def main():
     parser.add_argument("--events", default="/tmp/dt_monitor.events.jsonl", help="结构化事件 JSONL 输出路径")
     parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 onlyLogMatched/listenCids 的配置文件")
     parser.add_argument("--keep-copy", action="store_true", help="退出后保留临时副本")
+    parser.add_argument("-y", "--yes", action="store_true", help="检测到上一次运行时直接结束，不再询问")
     args = parser.parse_args()
     only_log_cids = only_log_cids_from_config(Path(args.config))
 
@@ -245,60 +344,73 @@ def main():
                 raise SystemExit("原客户端仍在运行，已停止。可加 --isolated-home 用独立登录态测试。")
 
     dylib = build_dylib()
-    prepare_copy(app_path)
-    copy_app = Path(COPY_APP)
-    copy_exe = copy_app / "Contents/MacOS/DingTalk"
-    inner_dylib = copy_app / "Contents/MacOS" / DYLIB_NAME
-    shutil.copy2(dylib, inner_dylib)
-    run(["/usr/bin/codesign", "--force", "--sign", "-", str(inner_dylib)])
-    patch_arm64_load_dylib(copy_exe, DYLIB_NAME)
-    run(["/usr/bin/codesign", "--force", "--sign", "-", str(copy_exe)])
-
-    env = os.environ.copy()
-    if args.isolated_home:
-        home = Path("/tmp/dt_monitor_home")
-        home.mkdir(parents=True, exist_ok=True)
-        env["HOME"] = str(home)
-        env["CFFIXED_USER_HOME"] = str(home)
-    env["DT_MONITOR_LOG"] = args.log
-    env["DT_MONITOR_EVENTS"] = args.events
-
-    log_path = Path(args.log)
-    if log_path.exists():
-        log_path.unlink()
-    events_path = Path(args.events)
-    if events_path.exists():
-        events_path.unlink()
-    child_log = log_path.with_name(log_path.stem + ".child.log")
-    if child_log.exists():
-        child_log.unlink()
-
-    started_at = time.time()
-    with open(child_log, "wb") as child_out:
-        proc = subprocess.Popen(
-            [str(copy_exe)],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=child_out,
-        )
-        print(f"[*] 已启动监控副本 pid={proc.pid}", flush=True)
-        if only_log_cids:
-            print(f"[*] 日志过滤已开启：仅显示命中监听 cid 的事件 ({', '.join(sorted(only_log_cids))})", flush=True)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
-            tail_log(str(log_path), proc, args.seconds, child_log=child_log, started_at=started_at,
-                     only_log_cids=only_log_cids)
-        except KeyboardInterrupt:
-            print("\n[*] 收到中断，结束监控", flush=True)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
+            signal.signal(sig, _raise_keyboard_interrupt)
+        except (ValueError, OSError):
+            pass
+    if not stop_previous_run(assume_yes=args.yes):
+        return 0
+    proc = None
+    try:
+        prepare_copy(app_path)
+        copy_app = Path(COPY_APP)
+        copy_exe = copy_app / "Contents/MacOS/DingTalk"
+        inner_dylib = copy_app / "Contents/MacOS" / DYLIB_NAME
+        shutil.copy2(dylib, inner_dylib)
+        run(["/usr/bin/codesign", "--force", "--sign", "-", str(inner_dylib)])
+        patch_arm64_load_dylib(copy_exe, DYLIB_NAME)
+        run(["/usr/bin/codesign", "--force", "--sign", "-", str(copy_exe)])
+
+        env = os.environ.copy()
+        if args.isolated_home:
+            home = Path("/tmp/dt_monitor_home")
+            home.mkdir(parents=True, exist_ok=True)
+            env["HOME"] = str(home)
+            env["CFFIXED_USER_HOME"] = str(home)
+        env["DT_MONITOR_LOG"] = args.log
+        env["DT_MONITOR_EVENTS"] = args.events
+
+        log_path = Path(args.log)
+        if log_path.exists():
+            log_path.unlink()
+        events_path = Path(args.events)
+        if events_path.exists():
+            events_path.unlink()
+        child_log = log_path.with_name(log_path.stem + ".child.log")
+        if child_log.exists():
+            child_log.unlink()
+
+        started_at = time.time()
+        with open(child_log, "wb") as child_out:
+            proc = subprocess.Popen(
+                [str(copy_exe)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=child_out,
+            )
+            print(f"[*] 已启动监控副本 pid={proc.pid}", flush=True)
+            if only_log_cids:
+                print(f"[*] 日志过滤已开启：仅显示命中监听 cid 的事件 ({', '.join(sorted(only_log_cids))})", flush=True)
+            try:
+                tail_log(str(log_path), proc, args.seconds, child_log=child_log, started_at=started_at,
+                         only_log_cids=only_log_cids)
+            except KeyboardInterrupt:
+                print("\n[*] 收到中断，结束监控", flush=True)
+        return 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-            if not args.keep_copy and Path(COPY_APP).exists():
-                shutil.rmtree(COPY_APP, ignore_errors=True)
-    return 0
+                    pass
+        if not args.keep_copy and Path(COPY_APP).exists():
+            shutil.rmtree(COPY_APP, ignore_errors=True)
 
 
 if __name__ == "__main__":

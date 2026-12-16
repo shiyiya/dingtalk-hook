@@ -117,6 +117,51 @@ function eventMessageKey(cid, msg, text) {
   ])).digest('hex')}`;
 }
 
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+async function acquireSendLock(lockPath) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await open(lockPath, 'wx', 0o600);
+      try {
+        await handle.writeFile(String(process.pid));
+      } catch (error) {
+        await handle.close().catch(() => {});
+        await unlink(lockPath).catch(() => {});
+        throw error;
+      }
+      return handle;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let stale = false;
+      try {
+        const info = await stat(lockPath);
+        const raw = (await readFile(lockPath, 'utf8')).trim();
+        const pid = /^\d+$/u.test(raw) ? Number(raw) : 0;
+        stale = pid > 0 ? !processAlive(pid) : Date.now() - info.mtimeMs > 10000;
+      } catch (readError) {
+        if (readError.code === 'ENOENT') continue;
+        stale = false;
+      }
+      if (!stale) throw new Error('发送锁已存在：请先确认没有另一个发送监听进程运行，不要重复启动');
+      try {
+        await unlink(lockPath);
+      } catch (unlinkError) {
+        if (unlinkError.code !== 'ENOENT') throw unlinkError;
+      }
+    }
+  }
+  throw new Error('无法获取发送锁：锁状态持续变化，请稍后重试');
+}
+
 async function readState(path) {
   try {
     const state = JSON.parse(await readFile(path, 'utf8'));
@@ -456,13 +501,7 @@ async function main() {
 
   try {
     if (values.send) {
-      try {
-        lock = await open(lockPath, 'wx', 0o600);
-      } catch (error) {
-        if (error.code === 'EEXIST') throw new Error('发送锁已存在：请先确认没有另一个发送监听进程运行，不要重复启动');
-        throw error;
-      }
-      await lock.writeFile(String(process.pid));
+      lock = await acquireSendLock(lockPath);
     }
     console.error(`监听事件文件：${eventsPath}`);
     console.error(`模式：${values['filter-only'] ? '仅筛选' : values.send ? '草稿并自动回复' : '仅草稿，不发送'}`);
