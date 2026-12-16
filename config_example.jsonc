@@ -1,0 +1,27 @@
+{
+  // 要监听的群 cid（留空时仅用于发现群/草稿；--send 会拒绝启动）
+  "listenCids": [""],
+  // 也可以按群标题匹配（需要事件里带 conversation.title）
+  "listenTitles": [""],
+  // 允许通过 webhook 机器人自动回复的群 cid；使用单个 --cid 启动 --send 时可留空，自动取该 cid
+  "replyCid": "",
+  // 只响应 @ 了自己账号的提及时填写；都留空时匹配目标群内任意带 @ 提及元数据的消息
+  "selfOpenIds": [],
+  "selfNames": [""],
+  // 没有 atOpenIds 元数据时是否退化用正文开头的 @ 判断（默认 false，避免误判和自回复循环）
+  "allowTextAtFallback": false,
+  // 忽略指定发送者
+  "ignoreSenderIds": [],
+  "ignoreSenderNames": [],
+  // 本地知识库文件（相对于本项目目录）与知识库 ID
+  "knowledgeFile": "./knowledge.md",
+  "notebookId": "01a239af-1acd-737d-adc2-14aabe6438f4",
+  // qodercli 模型（空字符串表示使用默认模型）
+  "model": "",
+  // 钉钉群机器人 webhook 凭证（含密钥，本文件已加入 .gitignore）
+  "webhookToken": "",
+  "webhookSecret": "",
+  // 问答超时与消息有效期（毫秒）
+  "answerTimeoutMs": 120000,
+  "maxMessageAgeMs": 600000,
+}

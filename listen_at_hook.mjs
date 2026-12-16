@@ -1,0 +1,406 @@
+#!/usr/bin/env node
+// 监听钉钉客户端 hook 输出的结构化事件，筛选群内 @ 消息，调用 qodercli 生成回答，
+// 可选通过统一配置 config.jsonc 中的群机器人 webhook 回复（不使用 dws）。
+//
+// 依赖同目录 run_monitor.py 启动的新版本监听（会写入 /tmp/dt_monitor.events.jsonl）。
+// 知识库、qodercli 调用与 webhook 发送逻辑全部在本项目内（knowledge.mjs），不依赖外部项目。
+
+import { parseArgs } from 'node:util';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readFile, stat, open, unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import * as bot from './knowledge.mjs';
+
+const workspace = dirname(fileURLToPath(import.meta.url));
+
+function sleep(ms) {
+  return new Promise(resolvePromise => setTimeout(resolvePromise, ms));
+}
+
+function asStringArray(value, name) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) {
+    throw new Error(`${name} 必须是非空字符串数组`);
+  }
+  return value.map(item => item.trim());
+}
+
+function messageText(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.text === 'string' && msg.text) return msg.text;
+  if (typeof msg.content === 'string' && msg.content) return msg.content;
+  const mc = msg.messageContent;
+  if (mc && typeof mc === 'object') {
+    for (const key of ['text', 'displayText', 'content', 'markdown', 'summary', 'title']) {
+      if (typeof mc[key] === 'string' && mc[key]) return mc[key];
+    }
+  }
+  return '';
+}
+
+function mentionEntries(value) {
+  const out = [];
+  const add = item => {
+    if (item === null || item === undefined) return;
+    if (typeof item === 'string' || typeof item === 'number') {
+      const text = String(item);
+      if (text) out.push(text);
+      return;
+    }
+    if (Array.isArray(item)) {
+      for (const x of item) add(x);
+      return;
+    }
+    if (typeof item === 'object') {
+      for (const [k, v] of Object.entries(item)) {
+        add(k);
+        add(v);
+      }
+    }
+  };
+  add(value);
+  return [...new Set(out)];
+}
+
+function isAtMe(msg, text, selfOpenIds, selfNames, allowTextAtFallback) {
+  const entries = mentionEntries(msg?.atOpenIds);
+  if (selfOpenIds.length) {
+    return entries.some(entry => selfOpenIds.some(id => entry === id || entry.includes(id)));
+  }
+  if (selfNames.length) {
+    if (selfNames.some(name => text.includes(`@${name}`))) return true;
+    return entries.some(entry => selfNames.some(name => entry.includes(name)));
+  }
+  if (entries.length > 0) return true;
+  if (allowTextAtFallback) return /(?:^|\s)@[^\s@]/.test(text);
+  return false;
+}
+
+function looksLikeGeneratedReply(text) {
+  return typeof text === 'string' &&
+    text.includes('\n\n问题：') &&
+    text.includes('\n\n--------------------\n\n');
+}
+
+function matchGroup(cid, listenCids) {
+  return !listenCids.length || listenCids.includes(cid) ? 'match' : 'skip';
+}
+
+function eventMessageKey(cid, msg, text) {
+  const rawId = msg?.messageId;
+  const id = rawId !== undefined && rawId !== null && String(rawId) !== '0' ? String(rawId) : '';
+  const localId = msg?.localId ? String(msg.localId) : '';
+  if (id) return `${cid}\u0000${id}`;
+  if (localId) return `${cid}\u0000local:${localId}`;
+  return `${cid}\u0000hash:${createHash('sha256').update(JSON.stringify([
+    msg?.senderId ?? null, msg?.createdAtMsec ?? null, text, msg?.messageType ?? null,
+  ])).digest('hex')}`;
+}
+
+async function readState(path) {
+  try {
+    const state = JSON.parse(await readFile(path, 'utf8'));
+    if (!state || typeof state !== 'object' || Array.isArray(state)) {
+      throw new Error('消息去重状态文件格式异常');
+    }
+    return state;
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+}
+
+async function main() {
+  const { values } = parseArgs({ options: {
+    config: { type: 'string', default: resolve(workspace, 'config.jsonc') },
+    events: { type: 'string', default: '/tmp/dt_monitor.events.jsonl' },
+    cid: { type: 'string', multiple: true },
+    send: { type: 'boolean', default: false },
+    once: { type: 'boolean', default: false },
+    'filter-only': { type: 'boolean', default: false },
+    'from-start': { type: 'boolean', default: false },
+    'poll-ms': { type: 'string', default: '200' },
+    help: { type: 'boolean', short: 'h' },
+  } });
+
+  if (values.help) {
+    console.log('用法：node listen_at_hook.mjs [--cid 群cid] [--send] [--filter-only] [--once]');
+    console.log('  默认监听 /tmp/dt_monitor.events.jsonl（由 run_monitor.py 写入），只生成草稿；--send 才通过已配置的群机器人回复。');
+    console.log('  未配置 --cid 且未加 --send 时，可监听所有群里的 @ 消息用于发现目标群 cid。');
+    console.log('  回复多个群需在 config.jsonc 的 replyTargets 中为每个群配置 cid 和对应的 webhookToken/webhookSecret。');
+    console.log('  --filter-only 只输出筛选结果，不调用 qodercli、不发送；--once 处理一条消息后退出。');
+    console.log('  --from-start 从事件文件开头读取（默认只处理启动后的新事件）。');
+    console.log('  --config 指定统一配置文件（默认同目录 config.jsonc）。');
+    return;
+  }
+
+  const pollMs = Number(values['poll-ms']);
+  if (!Number.isSafeInteger(pollMs) || pollMs <= 0) throw new Error('--poll-ms 必须是正整数');
+
+  const unifiedConfigPath = resolve(values.config);
+  let rawConfig;
+  try {
+    rawConfig = bot.parseConfig(await readFile(unifiedConfigPath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`配置文件不存在：${unifiedConfigPath}`);
+    throw error;
+  }
+  if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+    throw new Error('配置文件格式异常');
+  }
+  const listenerConfig = rawConfig;
+
+  const listenCids = values.cid?.length ? asStringArray(values.cid, '--cid') : asStringArray(listenerConfig.listenCids, 'listenCids');
+  const onlyLogMatched = listenerConfig.onlyLogMatched === true;
+  const selfOpenIds = asStringArray(listenerConfig.selfOpenIds, 'selfOpenIds');
+  const selfNames = asStringArray(listenerConfig.selfNames, 'selfNames');
+  const ignoreSenderIds = asStringArray(listenerConfig.ignoreSenderIds, 'ignoreSenderIds');
+  const ignoreSenderNames = asStringArray(listenerConfig.ignoreSenderNames, 'ignoreSenderNames');
+  const allowTextAtFallback = listenerConfig.allowTextAtFallback === true;
+
+  const baseConfig = { ...bot.validateConfig(rawConfig) };
+  const replyTargets = new Map();
+  if (Array.isArray(baseConfig.replyTargets)) {
+    for (const target of baseConfig.replyTargets) {
+      const cid = target.cid.trim();
+      replyTargets.set(cid, { cid, webhookToken: target.webhookToken, webhookSecret: target.webhookSecret });
+    }
+  } else if (typeof baseConfig.replyCid === 'string' && baseConfig.replyCid.trim()) {
+    const cid = baseConfig.replyCid.trim();
+    replyTargets.set(cid, { cid, webhookToken: baseConfig.webhookToken, webhookSecret: baseConfig.webhookSecret });
+  }
+  if (values.send && replyTargets.size === 0) {
+    throw new Error('使用 --send 必须在 config.jsonc 配置 replyTargets（或兼容的 replyCid）');
+  }
+  const statePath = resolve(workspace, '.message-state.json');
+
+  const controller = new AbortController();
+  let stopRequested = false;
+  const stop = () => {
+    stopRequested = true;
+    controller.abort(new Error('监听已停止'));
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
+  let lock;
+  const lockPath = resolve(workspace, '.at_listener.lock');
+  let state = null;
+  const titleByCid = new Map();
+  const seenAccepted = new Set();
+  const ignored = new Set();
+  const sentTexts = [];
+  let acceptedCount = 0;
+
+  async function handleMessage(msg, event) {
+    if (!msg || typeof msg !== 'object') return;
+    const cid = String(msg.conversationId || event.cid || '');
+    if (!cid) return;
+    const eventTitle = event.conversation && (event.conversation.title || event.conversation.displayTitle);
+    if (eventTitle) titleByCid.set(cid, String(eventTitle));
+    const title = titleByCid.get(cid) || (typeof eventTitle === 'string' ? eventTitle : '');
+    const text = messageText(msg);
+    if (!text) return;
+
+    const key = eventMessageKey(cid, msg, text);
+    if (ignored.has(key) || seenAccepted.has(key)) return;
+
+    const groupMatch = matchGroup(cid, listenCids);
+    if (groupMatch !== 'match') {
+      ignored.add(key);
+      return;
+    }
+
+    if (!isAtMe(msg, text, selfOpenIds, selfNames, allowTextAtFallback)) {
+      ignored.add(key);
+      return;
+    }
+
+    if (looksLikeGeneratedReply(text) || sentTexts.some(t => text.includes(t))) {
+      ignored.add(key);
+      return;
+    }
+    const senderId = msg.senderId !== undefined && msg.senderId !== null ? String(msg.senderId) : '';
+    const senderName = typeof msg.senderName === 'string' ? msg.senderName : '';
+    if (ignoreSenderIds.includes(senderId) || ignoreSenderNames.includes(senderName)) {
+      ignored.add(key);
+      return;
+    }
+    if (selfOpenIds.includes(senderId) || (senderName && selfNames.includes(senderName))) {
+      ignored.add(key);
+      return;
+    }
+
+    seenAccepted.add(key);
+    const createdAt = Number(msg.createdAtMsec);
+    const occurredAt = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number(event.ts) || Date.now());
+    const messageId = key.split('\u0000')[1];
+    const message = {
+      conversationId: cid,
+      messageId,
+      content: text,
+      sender: senderName || senderId,
+      senderId,
+      occurredAt,
+      conversationTitle: title,
+      raw: msg,
+    };
+    const effectiveConfig = {
+      ...baseConfig,
+      conversationIds: [cid],
+      replyConversationId: replyTargets.has(cid) ? cid : '',
+    };
+
+    const question = bot.questionFrom(message, effectiveConfig, Date.now(), reason => {
+      if (!onlyLogMatched) {
+        console.log(JSON.stringify({
+          type: 'message_skipped', cid, title, messageId: message.messageId,
+          contentType: typeof message.content, reason,
+        }));
+      }
+    });
+    if (!question) return;
+
+    acceptedCount += 1;
+    console.log(JSON.stringify({
+      type: 'message_accepted', cid, title, messageId: message.messageId,
+      sender: message.sender, question,
+      atOpenIds: mentionEntries(msg.atOpenIds),
+    }));
+
+    if (values['filter-only']) {
+      if (values.once) stopRequested = true;
+      return;
+    }
+
+    const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
+    const draft = await bot.answerQuestion(question, documents, effectiveConfig, controller.signal);
+    const reply = bot.replyText(draft, documents);
+    console.log(JSON.stringify({
+      type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
+      question, ...draft, text: reply,
+    }));
+
+    if (values.send) {
+      const target = replyTargets.get(cid);
+      if (target) {
+        if (!state) state = await readState(statePath);
+        const sendConfig = {
+          ...effectiveConfig,
+          replyConversationId: cid,
+          webhookToken: target.webhookToken,
+          webhookSecret: target.webhookSecret,
+        };
+        const sent = await bot.submitReply(
+          message, reply, sendConfig, state, statePath, controller.signal, fetch,
+        );
+        sentTexts.push(reply);
+        if (sentTexts.length > 30) sentTexts.shift();
+        console.log(JSON.stringify({
+          type: 'send_submitted', cid, messageId: message.messageId, status: sent.status,
+        }));
+      } else {
+        console.log(JSON.stringify({
+          type: 'send_skipped', messageId: message.messageId,
+          reason: `消息所在群 cid=${cid} 不在 replyTargets 中`,
+        }));
+      }
+    }
+    if (values.once) stopRequested = true;
+  }
+
+  async function handleLine(line) {
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      console.log(JSON.stringify({ type: 'event_parse_error', lineLength: line.length }));
+      return;
+    }
+    if (!event || typeof event !== 'object') return;
+    if (event.conversation && typeof event.conversation === 'object') {
+      const c = event.conversation.conversationId || event.cid;
+      const t = event.conversation.title || event.conversation.displayTitle;
+      if (c && t) titleByCid.set(String(c), String(t));
+    }
+    if (event.kind !== 'msg.service' && event.kind !== 'msg.convModel' && event.kind !== 'msg.convListModel') return;
+    const messages = Array.isArray(event.messages) ? event.messages : [];
+    for (const msg of messages) {
+      if (stopRequested || controller.signal.aborted) break;
+      try {
+        await handleMessage(msg, event);
+      } catch (error) {
+        if (controller.signal.aborted) break;
+        console.error(`本条消息未完成处理：${JSON.stringify(bot.redactLog(String(error?.message ?? error), baseConfig))}`);
+      }
+      if (stopRequested) break;
+    }
+  }
+
+  const eventsPath = resolve(values.events);
+  let offset = values['from-start'] ? 0 : await stat(eventsPath).then(s => s.size).catch(() => 0);
+  let pending = Buffer.alloc(0);
+
+  try {
+    if (values.send) {
+      try {
+        lock = await open(lockPath, 'wx', 0o600);
+      } catch (error) {
+        if (error.code === 'EEXIST') throw new Error('发送锁已存在：请先确认没有另一个发送监听进程运行，不要重复启动');
+        throw error;
+      }
+      await lock.writeFile(String(process.pid));
+    }
+    console.error(`监听事件文件：${eventsPath}`);
+    console.error(`模式：${values['filter-only'] ? '仅筛选' : values.send ? '草稿并自动回复' : '仅草稿，不发送'}`);
+    console.error(`目标群 cid：${listenCids.length ? listenCids.join(', ') : '(未限制/仅草稿)'}；回复群：${replyTargets.size ? [...replyTargets.keys()].join(', ') : '(未配置)'}；日志模式：${onlyLogMatched ? '仅命中监听' : '全部'}`);
+
+    while (!stopRequested && !controller.signal.aborted) {
+      let info;
+      try {
+        info = await stat(eventsPath);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        await sleep(pollMs);
+        continue;
+      }
+      if (info.size < offset) {
+        offset = 0;
+        pending = Buffer.alloc(0);
+      }
+      if (info.size > offset) {
+        const length = info.size - offset;
+        const handle = await open(eventsPath, 'r');
+        try {
+          const chunk = Buffer.alloc(length);
+          const { bytesRead } = await handle.read(chunk, 0, length, offset);
+          offset += bytesRead;
+          pending = Buffer.concat([pending, chunk.subarray(0, bytesRead)]);
+        } finally {
+          await handle.close();
+        }
+        let newline;
+        while (!stopRequested && !controller.signal.aborted && (newline = pending.indexOf(0x0a)) !== -1) {
+          const lineBuf = pending.subarray(0, newline);
+          pending = pending.subarray(newline + 1);
+          const line = lineBuf.toString('utf8').trim();
+          if (line) await handleLine(line);
+        }
+      }
+      if (stopRequested || controller.signal.aborted) break;
+      await sleep(pollMs);
+    }
+  } finally {
+    lock?.close().catch(() => {});
+    if (lock) await unlink(lockPath).catch(() => {});
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
+  console.error(`监听已结束，已接受并处理 ${acceptedCount} 条 @ 消息。`);
+}
+
+main().catch(error => {
+  console.error(error?.message ?? String(error));
+  process.exitCode = 1;
+});

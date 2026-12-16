@@ -1,0 +1,10 @@
+.DS_Store
+*.profraw
+dns_cache_file
+.venv-frida/
+.at_listener.lock
+dt_monitor.dylib
+config.jsonc
+.message-state.json
+.message-state.json.*.tmp
+knowledge.md

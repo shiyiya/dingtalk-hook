@@ -1,0 +1,90 @@
+# 钉钉 macOS 客户端消息与会话监听 Hook 规格
+
+## 交付文件
+- `run_monitor.py`：一键可运行副本监听脚本，自动复制客户端为临时副本 `/tmp/PingDingMonitor.app`、嵌入 `dt_monitor.dylib`、重签并启动，实时打印消息/会话事件。
+- `hook_original.py`：可回滚地注入原客户端包（`--apply` / `--restore` / `--status`），已在临时克隆副本验证注入和恢复。
+- `ORIGINAL_HOOK_REPORT.md`：直接 hook 原客户端的尝试记录、AMFI 拒绝证据与可行方案。
+- `dt_monitor.m` / `dt_monitor.dylib`：监听注入库，只读观察并写日志和结构化事件（`DT_MONITOR_EVENTS`，默认 `/tmp/dt_monitor.events.jsonl`），不修改参数。
+- `listen_at_hook.mjs` / `config.jsonc` / `knowledge.mjs`：读取结构化事件，筛选指定群内 @ 消息，使用本项目内置的知识库检索与 `qodercli` 问答逻辑生成回复；加 `--send` 才通过统一 `config.jsonc` 配置的群机器人 webhook 回复，不使用 `dws`；群机器人回复不附带 @ 提醒。`config.jsonc` 统一保存监听群、回复群、知识库与 webhook 配置；`knowledge.md`、`.message-state.json` 均在 `dingtalk-hook` 目录内，不依赖外部项目。
+- `run_reply.py`：一键启动器，自动启动监控副本（等 `[ready]` 后）再启动回复监听，默认自动回复；`--draft` 只生成草稿；Ctrl-C 一起停止并清理。启动前会检查已有监控/监听进程，避免覆盖运行中的副本。
+- `hook_dingtalk.js`：Frida 只读 Hook 脚本（仅观察参数，不修改调用）。
+- `run_hooks.py`：Frida 启动器，自动拼接 ObjC bridge 并附加到指定 PID。
+- `dt_probe.m` / `dt_probe.dylib`：隔离副本动态核对用诊断库。
+- `runtime_verify.log`：在临时副本上的运行核对结果（15/15 `MATCH`，`[ready] all 15 hooks installed`）。
+
+## 直接运行方式（推荐）
+```bash
+cd /Users/yii/code/dingtalk-hook
+python3 run_monitor.py
+```
+1. 脚本检测到原客户端正在运行时会提示先退出原客户端（⌘Q），然后按回车继续。
+2. 脚本启动 `/tmp/PingDingMonitor.app` 副本并实时打印日志；若副本需要登录，在副本窗口登录测试账号。首次启动到出现 `[ready] all 15 hooks installed` 可能需要 10–35 秒。
+3. 另一个账号发送消息后，终端会出现 `[event] msg.service ...` / `[event] msg.convModel ...` / `[event] msg.convListModel ...`，包含 `cid`、消息 `messageId`/`senderId`/`text` 等。
+4. 按 Ctrl-C 结束并清理副本；临时日志为 `/tmp/dt_monitor.log`，客户端 stderr 为 `/tmp/dt_monitor.child.log`。若副本异常退出，终端会打印退出信号、客户端输出尾部及崩溃报告路径。
+5. 不想退出原客户端或使用独立登录态时运行 `python3 run_monitor.py --isolated-home`，在副本窗口登录测试账号即可。
+
+## 运行验证结果
+- 15/15 个目标类和方法均找到，IMP 偏移全部为 `MATCH`（见 `runtime_verify.log`）。
+- 验证方式：复制 `/Applications/PingDing.app` 到临时副本，嵌入包内 `@executable_path/dt_monitor.dylib` 并 ad-hoc 重签，在隔离 HOME 下启动；`[ready] all 15 hooks installed`。
+- 真实登录态副本验证：运行 45 秒，收到 4 条事件（`msg.service`、`conv.lastMessageUpdated`），进程未崩溃；验证日志已清理。
+- 2026-12-16 修复：`prop_obj` 原先将任意属性 getter 返回值当 `id` 使用，接收真实消息时因非对象返回值触发 `EXC_BAD_ACCESS`（崩溃栈 `prop_obj -> objc_retain`）；已改为 KVC 读取并捕获异常，`run_monitor.py` 不再丢弃客户端 stderr。
+- 原始 `/Applications/PingDing.app` 未修改、未注入。
+
+## Hook 规格
+
+### 消息更新链路
+1. `DTMojoMessageService` `- didUpdatedNewMessagesWithCid:newMessages:` 偏移 `0x131ba50`
+   - 参数：x2 `cid` NSString、x3 `newMessages` NSArray。
+2. `DTConversationModel` `- messageService:didUpdatedNewMessagesWithCid:newMessages:` 偏移 `0x1c689d4`
+   - 参数：x2 `messageService`、x3 `cid`、x4 `newMessages`。
+3. `DTConversationListModel` `- messageService:didUpdatedNewMessagesWithCid:newMessages:` 偏移 `0x16092c0`
+   - 参数：x2 `messageService`、x3 `cid`、x4 `newMessages`。
+补充：协议 `DTConversationModelDelegate` 中存在对应回调定义，未在静态 ObjC 方法表中找到实现（可能为动态/Swift/其他模块）。
+
+### 会话删除链路
+5. `DTMojoConversationService` `- conversationDidDelete:` 偏移 `0x2d96ec`
+   - 参数：x2 `cidOrServiceArg` 对象。
+6. `DTConversationListModel` `- conversationService:didDelete:` 偏移 `0x16032a4`
+   - 参数：x2 `conversationService`、x3 `cid`。
+
+### 会话末条消息更新
+7. `DTConversationListModel` `- conversationService:conversationDidUpdatedLastMessageWithId:lastMessage:newIndex:rollback:` 偏移 `0x16019d0`
+   - 参数：x2 `conversationService`、x3 `cid`、x4 `lastMessage`、x5 `newIndex`(q)、x6 `rollback`(B)。
+
+### 会话列表结构变更
+8. `DTConversationListModel` `- addConversation:index:` 偏移 `0x15fe540`
+   - 参数：x2 `conversation`、x3 `index`(q)。
+9. `DTConversationListModel` `- updateConversation:type:index:` 偏移 `0x1600298`
+   - 参数：x2 `conversation`、x3 `type`(q)、x4 `index`(q)。
+
+### 控制器代理回调
+10. `DTStreamLineListController` `- conversationListModel:didAddedConversation:index:` `0x12d6960`
+11. `DTStreamLineListController` `- conversationListModel:didUpdatedConversation:type:index:` `0x12d7a24`
+12. `DTStreamLineListController` `- conversationListModel:didDeleteConversation:index:` `0x12d7dd0`
+13. `DTChatConversationListController` `- conversationListModel:didAddedConversation:index:` `0x1330aec`
+14. `DTChatConversationListController` `- conversationListModel:didUpdatedConversation:type:index:` `0x1330be8`
+15. `DTChatConversationListController` `- conversationListModel:didDisbandConversation:index:fromRemote:` `0x1331040`
+16. `DTChatConversationListController` `- conversationListModel:didKickOutConversation:index:` `0x13312a4`
+
+代理回调参数均为 x2 model、x3 conversation、后续 type/index/fromRemote；协议类型编码见静态分析记录（如 `didAddedConversation:index:` 为 `v40@0:8@16@24q32`）。
+
+## 群内 @ 监听并调用 qodercli 回复
+### 一键启动（推荐）
+```bash
+cd /Users/yii/code/dingtalk-hook
+python3 run_reply.py          # 监控副本 + 群内 @ 自动回复
+python3 run_reply.py --draft  # 只生成草稿，不发送
+```
+`run_reply.py` 会先启动 `run_monitor.py`，等日志出现 `[ready] all 15 hooks installed` 后再启动 `listen_at_hook.mjs`（默认带 `--send`）；按 Ctrl-C 同时停止两者并清理临时副本。若检测到已有监控副本或回复监听在运行，会拒绝启动并提示先 Ctrl-C 原进程。
+
+### 分开启动与发现群
+1. 重新启动监控以加载新版 dylib：`python3 run_monitor.py`；启动后会生成结构化事件 `/tmp/dt_monitor.events.jsonl`。
+2. 发现目标群：先不配置 `listenCids`，运行 `node listen_at_hook.mjs --filter-only`，在目标群 @ 机器人/测试账号后，从输出的 `message_accepted` 行复制 `cid`。
+3. 填写 `config.jsonc` 的 `listenCids`、`replyTargets`；如需只响应 @ 自己，再填 `selfOpenIds` 或 `selfNames`（留空时匹配任意带 @ 元数据的消息）。知识库与 webhook 配置同样在 `config.jsonc` 中。
+4. 仅生成草稿（不发送）：`node listen_at_hook.mjs --cid <群cid>`；确认草稿内容正常后，用 `node listen_at_hook.mjs --cid <群cid> --send` 自动回复。`replyTargets` 为数组，每项包含 `cid`、`webhookToken`、`webhookSecret`；每个群需要各自的群机器人 webhook（token 绑定单个群），可配置多个群。
+5. 常用选项：`--once` 处理一条后退出；`--from-start` 从事件文件开头读取；`--filter-only` 只筛选不调用 qodercli；`--config <路径>` 指定统一配置文件（默认 `config.jsonc`）。配置 `onlyLogMatched: true` 时终端日志只显示命中 `listenCids` 的事件。`config.jsonc` 包含密钥，已加入 `.gitignore`。
+
+## 使用方式
+1. 使用允许调试的测试构建/签名包启动客户端，记录 PID。
+2. 运行 `.venv-frida/bin/python run_hooks.py <pid>`；仅核对偏移可用 `--verify-only`。
+3. 当前本机原始客户端带 Hardened Runtime 且 DevToolsSecurity 未启用，Frida attach 返回 PermissionDenied；需调试签名测试包，或在测试机启用开发者调试后进行附加。

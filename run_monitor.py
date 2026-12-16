@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""一键启动钉钉消息/会话只读监听。
+
+做法：复制本机 /Applications/PingDing.app 到临时副本，在副本包内嵌入
+dt_monitor.dylib 并 ad-hoc 重签，然后启动副本。原客户端应用本身不修改。
+
+用法：
+  python3 run_monitor.py                 # 使用当前用户登录态；需先退出正在运行的原客户端
+  python3 run_monitor.py --isolated-home # 使用全新 HOME，在副本里登录测试账号
+  python3 run_monitor.py --seconds 10    # 运行指定秒数后退出
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_APP = "/Applications/PingDing.app"
+COPY_APP = "/tmp/PingDingMonitor.app"
+DYLIB_NAME = "dt_monitor.dylib"
+
+
+def run(cmd, check=True):
+    print("[run]", " ".join(str(x) for x in cmd), flush=True)
+    return subprocess.run(cmd, check=check)
+
+
+def build_dylib():
+    src = HERE / "dt_monitor.m"
+    out = HERE / DYLIB_NAME
+    if not src.exists():
+        raise SystemExit(f"缺少源码: {src}")
+    if (not out.exists()) or src.stat().st_mtime > out.stat().st_mtime:
+        run(["/usr/bin/clang", "-dynamiclib", "-fobjc-arc", "-framework", "Foundation",
+             "-arch", "arm64", "-o", str(out), str(src)])
+        run(["/usr/bin/codesign", "--force", "--sign", "-", str(out)])
+    return out
+
+
+def align8(n):
+    return (n + 7) & ~7
+
+
+def patch_arm64_load_dylib(exe_path, dylib_name):
+    data = bytearray(Path(exe_path).read_bytes())
+    magic_be = struct.unpack_from(">I", data, 0)[0]
+    slice_off = 0
+    if magic_be == 0xCAFEBABE:
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        slice_off = None
+        for i in range(nfat):
+            cputype, _, offset, size, _ = struct.unpack_from(">IIIII", data, 8 + i * 20)
+            if cputype == 0x0100000C:
+                slice_off = offset
+                break
+        if slice_off is None:
+            raise SystemExit("二进制中没有 arm64 slice")
+    magic = struct.unpack_from("<I", data, slice_off)[0]
+    if magic != 0xFEEDFACF:
+        raise SystemExit(f"未知 Mach-O 魔数: {hex(magic)}")
+    ncmds = struct.unpack_from("<I", data, slice_off + 16)[0]
+    sizeofcmds = struct.unpack_from("<I", data, slice_off + 20)[0]
+
+    p = slice_off + 32
+    min_section_off = None
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, p)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            nsects = struct.unpack_from("<I", data, p + 64)[0]
+            sp = p + 72
+            for _ in range(nsects):
+                foff = struct.unpack_from("<I", data, sp + 48)[0]
+                if foff > 0 and (min_section_off is None or foff < min_section_off):
+                    min_section_off = foff
+                sp += 80
+        p += cmdsize
+
+    if min_section_off is None:
+        raise SystemExit("未找到 Mach-O section 起始偏移")
+    cmd_end = 32 + sizeofcmds
+    name = f"@executable_path/{dylib_name}".encode() + b"\0"
+    cmdsize = align8(24 + len(name))
+    if cmd_end + cmdsize > min_section_off:
+        raise SystemExit(f"Mach-O header 空间不足: end={hex(cmd_end)} need={hex(cmdsize)} limit={hex(min_section_off)}")
+
+    off = slice_off + cmd_end
+    payload = struct.pack("<IIIIII", 0xC, cmdsize, 24, 0, 0, 0) + name + b"\0" * (cmdsize - 24 - len(name))
+    data[off:off + cmdsize] = payload
+    struct.pack_into("<I", data, slice_off + 16, ncmds + 1)
+    struct.pack_into("<I", data, slice_off + 20, sizeofcmds + cmdsize)
+    Path(exe_path).write_bytes(data)
+    print(f"[*] 已写入包内加载命令 {name[:-1].decode()} (cmdsize={cmdsize})", flush=True)
+
+
+def original_pids(app_path):
+    target = str(Path(app_path) / "Contents/MacOS/DingTalk")
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    pids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        pid_s, _, cmd = line.partition(" ")
+        if cmd.strip() == target:
+            pids.append(pid_s)
+    return pids
+
+
+def prepare_copy(app_path):
+    if Path(COPY_APP).exists():
+        shutil.rmtree(COPY_APP)
+    run(["/bin/cp", "-cR", str(app_path), COPY_APP])
+
+
+def latest_crash_report(since):
+    report_dir = Path.home() / "Library/Logs/DiagnosticReports"
+    if not report_dir.exists():
+        return None
+    best = None
+    for p in report_dir.glob("DingTalk-*.ips"):
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        if mt >= since and (best is None or mt > best[0]):
+            best = (mt, p)
+    return best[1] if best else None
+
+
+def load_jsonc(path):
+    text = path.read_text(encoding="utf-8")
+    cleaned = re.sub(
+        r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',
+        lambda m: m.group(0) if m.group(0).startswith('"') else " ",
+        text,
+    )
+    cleaned = re.sub(
+        r'"(?:\\.|[^"\\])*"|,(\s*[}\]])',
+        lambda m: m.group(1) if m.group(1) is not None else m.group(0),
+        cleaned,
+    )
+    return json.loads(cleaned)
+
+
+def only_log_cids_from_config(path):
+    if not path.exists():
+        return None
+    try:
+        config = load_jsonc(path)
+    except Exception as exc:
+        print(f"[!] 读取日志配置失败，未启用过滤: {exc}", flush=True)
+        return None
+    if not isinstance(config, dict) or config.get("onlyLogMatched") is not True:
+        return None
+    cids = config.get("listenCids")
+    if not isinstance(cids, list):
+        return None
+    allowed = {item.strip() for item in cids if isinstance(item, str) and item.strip()}
+    return allowed or None
+
+
+def filter_event_chunk(chunk, only_cids):
+    if not only_cids or not chunk:
+        return chunk
+    kept = []
+    for line in chunk.splitlines(keepends=True):
+        if line.startswith("[event]"):
+            match = re.search(r'\bcid="?([^\s"]+)', line)
+            cid = match.group(1).rstrip('"') if match else ""
+            if cid not in only_cids:
+                continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def tail_log(log_path, proc, seconds, child_log=None, started_at=0.0, only_log_cids=None):
+    print(f"[*] 实时日志: {log_path}", flush=True)
+    print("[*] 等待事件；收到消息时会打印 [event] 行。按 Ctrl-C 结束监控。", flush=True)
+    pos = 0
+    start = time.time()
+    while True:
+        if proc.poll() is not None:
+            rc = proc.returncode
+            if rc < 0:
+                print(f"[!] 监控副本已崩溃，exit={rc} (signal {-rc})", flush=True)
+                crash = latest_crash_report(started_at)
+                if crash:
+                    print(f"[!] 崩溃报告: {crash}", flush=True)
+            else:
+                print(f"[!] 监控副本已退出，exit={rc}", flush=True)
+            if child_log and child_log.exists() and child_log.stat().st_size > 0:
+                try:
+                    lines = child_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                    print("[*] 客户端输出(最后 15 行):", flush=True)
+                    for line in lines[-15:]:
+                        print("    " + line, flush=True)
+                except OSError:
+                    pass
+            break
+        if os.path.exists(log_path):
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+            if chunk:
+                chunk = filter_event_chunk(chunk, only_log_cids)
+            if chunk:
+                print(chunk, end="" if chunk.endswith("\n") else "\n", flush=True)
+        if seconds > 0 and time.time() - start >= seconds:
+            break
+        time.sleep(0.2)
+    return
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--app", default=DEFAULT_APP)
+    parser.add_argument("--seconds", type=float, default=0, help="0 表示一直运行")
+    parser.add_argument("--isolated-home", action="store_true", help="使用 /tmp/dt_monitor_home 作为 HOME")
+    parser.add_argument("--log", default="/tmp/dt_monitor.log")
+    parser.add_argument("--events", default="/tmp/dt_monitor.events.jsonl", help="结构化事件 JSONL 输出路径")
+    parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 onlyLogMatched/listenCids 的配置文件")
+    parser.add_argument("--keep-copy", action="store_true", help="退出后保留临时副本")
+    args = parser.parse_args()
+    only_log_cids = only_log_cids_from_config(Path(args.config))
+
+    app_path = Path(args.app)
+    if not (app_path / "Contents/MacOS/DingTalk").exists():
+        raise SystemExit(f"未找到客户端: {app_path}")
+
+    if not args.isolated_home:
+        pids = original_pids(app_path)
+        if pids:
+            print(f"[!] 检测到原客户端正在运行 (pid={','.join(pids)})。", flush=True)
+            if sys.stdin.isatty():
+                input("请先完全退出原客户端（菜单栏退出/⌘Q），然后按回车继续，或 Ctrl-C 取消...")
+                pids = original_pids(app_path)
+            if pids:
+                raise SystemExit("原客户端仍在运行，已停止。可加 --isolated-home 用独立登录态测试。")
+
+    dylib = build_dylib()
+    prepare_copy(app_path)
+    copy_app = Path(COPY_APP)
+    copy_exe = copy_app / "Contents/MacOS/DingTalk"
+    inner_dylib = copy_app / "Contents/MacOS" / DYLIB_NAME
+    shutil.copy2(dylib, inner_dylib)
+    run(["/usr/bin/codesign", "--force", "--sign", "-", str(inner_dylib)])
+    patch_arm64_load_dylib(copy_exe, DYLIB_NAME)
+    run(["/usr/bin/codesign", "--force", "--sign", "-", str(copy_exe)])
+
+    env = os.environ.copy()
+    if args.isolated_home:
+        home = Path("/tmp/dt_monitor_home")
+        home.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(home)
+        env["CFFIXED_USER_HOME"] = str(home)
+    env["DT_MONITOR_LOG"] = args.log
+    env["DT_MONITOR_EVENTS"] = args.events
+
+    log_path = Path(args.log)
+    if log_path.exists():
+        log_path.unlink()
+    events_path = Path(args.events)
+    if events_path.exists():
+        events_path.unlink()
+    child_log = log_path.with_name(log_path.stem + ".child.log")
+    if child_log.exists():
+        child_log.unlink()
+
+    started_at = time.time()
+    with open(child_log, "wb") as child_out:
+        proc = subprocess.Popen(
+            [str(copy_exe)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=child_out,
+        )
+        print(f"[*] 已启动监控副本 pid={proc.pid}", flush=True)
+        if only_log_cids:
+            print(f"[*] 日志过滤已开启：仅显示命中监听 cid 的事件 ({', '.join(sorted(only_log_cids))})", flush=True)
+        try:
+            tail_log(str(log_path), proc, args.seconds, child_log=child_log, started_at=started_at,
+                     only_log_cids=only_log_cids)
+        except KeyboardInterrupt:
+            print("\n[*] 收到中断，结束监控", flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if not args.keep_copy and Path(COPY_APP).exists():
+                shutil.rmtree(COPY_APP, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

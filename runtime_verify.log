@@ -1,0 +1,32 @@
+[monitor] loaded pid=86668
+[verify] DTMojoMessageService didUpdatedNewMessagesWithCid:newMessages: imp=0x105ec3a50 off=0x131ba50 expected=0x131ba50 MATCH
+[hook] installed DTMojoMessageService didUpdatedNewMessagesWithCid:newMessages:
+[verify] DTConversationModel messageService:didUpdatedNewMessagesWithCid:newMessages: imp=0x1068109d4 off=0x1c689d4 expected=0x1c689d4 MATCH
+[hook] installed DTConversationModel messageService:didUpdatedNewMessagesWithCid:newMessages:
+[verify] DTConversationListModel messageService:didUpdatedNewMessagesWithCid:newMessages: imp=0x1061b12c0 off=0x16092c0 expected=0x16092c0 MATCH
+[hook] installed DTConversationListModel messageService:didUpdatedNewMessagesWithCid:newMessages:
+[verify] DTConversationListModel addConversation:index: imp=0x1061a6540 off=0x15fe540 expected=0x15fe540 MATCH
+[hook] installed DTConversationListModel addConversation:index:
+[verify] DTConversationListModel updateConversation:type:index: imp=0x1061a8298 off=0x1600298 expected=0x1600298 MATCH
+[hook] installed DTConversationListModel updateConversation:type:index:
+[verify] DTMojoConversationService conversationDidDelete: imp=0x104e816ec off=0x2d96ec expected=0x2d96ec MATCH
+[hook] installed DTMojoConversationService conversationDidDelete:
+[verify] DTConversationListModel conversationService:didDelete: imp=0x1061ab2a4 off=0x16032a4 expected=0x16032a4 MATCH
+[hook] installed DTConversationListModel conversationService:didDelete:
+[verify] DTConversationListModel conversationService:conversationDidUpdatedLastMessageWithId:lastMessage:newIndex:rollback: imp=0x1061a99d0 off=0x16019d0 expected=0x16019d0 MATCH
+[hook] installed DTConversationListModel conversationService:conversationDidUpdatedLastMessageWithId:lastMessage:newIndex:rollback:
+[verify] DTStreamLineListController conversationListModel:didAddedConversation:index: imp=0x105e7e960 off=0x12d6960 expected=0x12d6960 MATCH
+[hook] installed DTStreamLineListController conversationListModel:didAddedConversation:index:
+[verify] DTStreamLineListController conversationListModel:didUpdatedConversation:type:index: imp=0x105e7fa24 off=0x12d7a24 expected=0x12d7a24 MATCH
+[hook] installed DTStreamLineListController conversationListModel:didUpdatedConversation:type:index:
+[verify] DTStreamLineListController conversationListModel:didDeleteConversation:index: imp=0x105e7fdd0 off=0x12d7dd0 expected=0x12d7dd0 MATCH
+[hook] installed DTStreamLineListController conversationListModel:didDeleteConversation:index:
+[verify] DTChatConversationListController conversationListModel:didAddedConversation:index: imp=0x105ed8aec off=0x1330aec expected=0x1330aec MATCH
+[hook] installed DTChatConversationListController conversationListModel:didAddedConversation:index:
+[verify] DTChatConversationListController conversationListModel:didUpdatedConversation:type:index: imp=0x105ed8be8 off=0x1330be8 expected=0x1330be8 MATCH
+[hook] installed DTChatConversationListController conversationListModel:didUpdatedConversation:type:index:
+[verify] DTChatConversationListController conversationListModel:didDisbandConversation:index:fromRemote: imp=0x105ed9040 off=0x1331040 expected=0x1331040 MATCH
+[hook] installed DTChatConversationListController conversationListModel:didDisbandConversation:index:fromRemote:
+[verify] DTChatConversationListController conversationListModel:didKickOutConversation:index: imp=0x105ed92a4 off=0x13312a4 expected=0x13312a4 MATCH
+[hook] installed DTChatConversationListController conversationListModel:didKickOutConversation:index:
+[ready] all 15 hooks installed; waiting for events

@@ -1,0 +1,510 @@
+// 钉钉 macOS 客户端消息/会话只读监听库（仅用于隔离副本或经确认的调试环境）。
+// 只观察回调参数并写日志，不修改参数、不替换业务结果。
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <mach-o/dyld.h>
+#import <dispatch/dispatch.h>
+#import <pthread.h>
+#import <unistd.h>
+#import <stdarg.h>
+#import <stdlib.h>
+#import <string.h>
+
+static FILE *g_log = NULL;
+static FILE *g_events = NULL;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void log_line(NSString *fmt, ...) {
+    if (!g_log) {
+        const char *env = getenv("DT_MONITOR_LOG");
+        const char *path = (env && env[0]) ? env : "/tmp/dt_monitor.log";
+        g_log = fopen(path, "a");
+        if (!g_log) return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    pthread_mutex_lock(&g_lock);
+    fprintf(g_log, "%s\n", msg.UTF8String);
+    fflush(g_log);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void write_event_json(NSDictionary *event) {
+    if (!event) return;
+    if (!g_events) {
+        const char *env = getenv("DT_MONITOR_EVENTS");
+        if (!env || !env[0]) return;
+        g_events = fopen(env, "a");
+        if (!g_events) return;
+    }
+    @try {
+        if (![NSJSONSerialization isValidJSONObject:event]) {
+            log_line(@"[event-json] invalid event object");
+            return;
+        }
+        NSError *err = nil;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:&err];
+        if (!data) {
+            log_line(@"[event-json] encode failed: %@", err.localizedDescription ?: @"?");
+            return;
+        }
+        pthread_mutex_lock(&g_lock);
+        fwrite(data.bytes, 1, data.length, g_events);
+        fputc('\n', g_events);
+        fflush(g_events);
+        pthread_mutex_unlock(&g_lock);
+    } @catch (NSException *ex) {
+        log_line(@"[event-json] write error: %@", ex.reason ?: @"?");
+    }
+}
+
+static NSString *clip(NSString *s, NSUInteger max) {
+    if (!s) return @"";
+    NSString *v = [s stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    v = [v stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    if (v.length > max) v = [[v substringToIndex:max] stringByAppendingString:@"..."];
+    return v;
+}
+
+static id prop_obj(id obj, const char *name) {
+    if (!obj || !name) return nil;
+    @try {
+        // 用 KVC 读取：自动兼容对象/基本类型属性，避免把非对象 getter 返回值强转成 id 导致崩溃。
+        return [obj valueForKey:[NSString stringWithUTF8String:name]];
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+static NSString *prop_string(id obj, const char *name) {
+    id v = prop_obj(obj, name);
+    if (!v) return nil;
+    if ([v isKindOfClass:[NSString class]]) return (NSString *)v;
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+    if ([v isKindOfClass:[NSAttributedString class]]) return [(NSAttributedString *)v string];
+    return [v description];
+}
+
+static NSString *safe_desc(id obj) {
+    if (!obj) return @"nil";
+    if ([obj isKindOfClass:[NSString class]]) return [NSString stringWithFormat:@"\"%@\"", clip((NSString *)obj, 200)];
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj stringValue];
+    return [NSString stringWithFormat:@"<%@:%p>", NSStringFromClass([obj class]), obj];
+}
+
+static NSString *message_summary(id msg) {
+    if (!msg) return @"nil";
+    NSMutableString *s = [NSMutableString stringWithFormat:@"{cls=%@", NSStringFromClass([msg class])];
+    NSString *mid = prop_string(msg, "messageId");
+    if (mid) [s appendFormat:@" messageId=%@", clip(mid, 80)];
+    NSString *cid = prop_string(msg, "conversationId");
+    if (cid) [s appendFormat:@" cid=%@", clip(cid, 80)];
+    NSString *sender = prop_string(msg, "senderId");
+    if (sender) [s appendFormat:@" senderId=%@", clip(sender, 80)];
+    id mt = prop_obj(msg, "messageType");
+    if (mt) [s appendFormat:@" type=%@", safe_desc(mt)];
+    NSString *text = prop_string(msg, "text");
+    if (!text) text = prop_string(msg, "displayText");
+    if (!text) text = prop_string(msg, "content");
+    if (text.length > 0) [s appendFormat:@" text=\"%@\"", clip(text, 160)];
+    [s appendString:@"}"];
+    return s;
+}
+
+static NSString *messages_summary(id arr) {
+    if (!arr) return @"nil";
+    if (![arr isKindOfClass:[NSArray class]]) return safe_desc(arr);
+    NSArray *a = (NSArray *)arr;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"count=%lu items=[", (unsigned long)a.count];
+    NSUInteger n = MIN(a.count, (NSUInteger)3);
+    for (NSUInteger i = 0; i < n; i++) {
+        if (i > 0) [s appendString:@", "];
+        [s appendString:message_summary(a[i])];
+    }
+    [s appendString:@"]"];
+    return s;
+}
+
+static NSString *conversation_summary(id conv) {
+    if (!conv) return @"nil";
+    NSMutableString *s = [NSMutableString stringWithFormat:@"{cls=%@", NSStringFromClass([conv class])];
+    NSString *cid = prop_string(conv, "conversationId");
+    if (cid) [s appendFormat:@" cid=%@", clip(cid, 80)];
+    NSString *title = prop_string(conv, "title");
+    if (!title) title = prop_string(conv, "displayTitle");
+    if (title) [s appendFormat:@" title=\"%@\"", clip(title, 80)];
+    id lm = prop_obj(conv, "lastMessage");
+    if (lm) [s appendFormat:@" lastMessage=%@", message_summary(lm)];
+    [s appendString:@"}"];
+    return s;
+}
+
+static id json_safe_value(id v, NSUInteger depth) {
+    if (!v || v == (id)[NSNull null]) return [NSNull null];
+    if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) return v;
+    if ([v isKindOfClass:[NSAttributedString class]]) return [(NSAttributedString *)v string] ?: @"";
+    if ([v isKindOfClass:[NSDate class]]) return @((long long)([(NSDate *)v timeIntervalSince1970] * 1000.0));
+    if (depth >= 3) return clip([v description], 500) ?: @"";
+    if ([v isKindOfClass:[NSArray class]]) {
+        NSArray *a = (NSArray *)v;
+        NSMutableArray *out = [NSMutableArray array];
+        NSUInteger n = MIN(a.count, (NSUInteger)40);
+        for (NSUInteger i = 0; i < n; i++) [out addObject:json_safe_value(a[i], depth + 1)];
+        return out;
+    }
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)v;
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSUInteger i = 0;
+        for (id k in dict) {
+            if (i++ >= 40) break;
+            NSString *key = [k isKindOfClass:[NSString class]] ? k : [k description];
+            if (!key) continue;
+            out[key] = json_safe_value(dict[k], depth + 1);
+        }
+        return out;
+    }
+    return clip([v description], 1000) ?: @"";
+}
+
+static NSDictionary *message_content_dict(id mc) {
+    if (!mc) return nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSString *cls = NSStringFromClass([mc class]);
+    if (cls) d[@"cls"] = cls;
+    NSArray<NSString *> *keys = @[@"contentType", @"text", @"content", @"displayText",
+                                  @"markdown", @"title", @"summary", @"templateId", @"templateData"];
+    for (NSString *key in keys) {
+        id v = prop_obj(mc, key.UTF8String);
+        if (v) d[key] = json_safe_value(v, 0);
+    }
+    return d;
+}
+
+static NSString *extract_message_text(id msg) {
+    id mc = prop_obj(msg, "messageContent");
+    if (mc) {
+        NSArray<NSString *> *keys = @[@"text", @"displayText", @"content", @"markdown", @"summary", @"title"];
+        for (NSString *key in keys) {
+            id v = prop_obj(mc, key.UTF8String);
+            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) return (NSString *)v;
+            if ([v isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)v string].length > 0) {
+                return [(NSAttributedString *)v string];
+            }
+        }
+    }
+    NSArray<NSString *> *keys = @[@"text", @"displayText", @"content", @"markdown", @"summary", @"title"];
+    for (NSString *key in keys) {
+        id v = prop_obj(msg, key.UTF8String);
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) return (NSString *)v;
+        if ([v isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)v string].length > 0) {
+            return [(NSAttributedString *)v string];
+        }
+    }
+    return nil;
+}
+
+static NSDictionary *event_message_dict(id msg) {
+    if (!msg) return nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSString *cls = NSStringFromClass([msg class]);
+    if (cls) d[@"cls"] = cls;
+    NSArray<NSString *> *keys = @[@"conversationId", @"localId", @"messageId", @"senderId", @"senderName",
+                                  @"messageType", @"messageContentType", @"createdAtMsec", @"readStatus",
+                                  @"recallStatus", @"messageStatus", @"isSilent", @"isQuiet", @"isSelf",
+                                  @"content", @"displayName", @"updateTS", @"atOpenIds", @"atCustomRoleIds",
+                                  @"atRoleIds", @"extension", @"privateExtension"];
+    for (NSString *key in keys) {
+        id v = prop_obj(msg, key.UTF8String);
+        if (v) d[key] = json_safe_value(v, 0);
+    }
+    id mc = prop_obj(msg, "messageContent");
+    if (mc) d[@"messageContent"] = message_content_dict(mc);
+    NSString *text = extract_message_text(msg);
+    if (text.length > 0) {
+        d[@"text"] = text;
+        if (!d[@"content"]) d[@"content"] = text;
+    }
+    return d;
+}
+
+static NSDictionary *event_conversation_dict(id conv) {
+    if (!conv) return nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSString *cls = NSStringFromClass([conv class]);
+    if (cls) d[@"cls"] = cls;
+    NSArray<NSString *> *keys = @[@"conversationId", @"title", @"displayTitle", @"originConvTitle",
+                                  @"lastMessageId", @"lastMsgId", @"localId", @"isSelf"];
+    for (NSString *key in keys) {
+        id v = prop_obj(conv, key.UTF8String);
+        if (v) d[key] = json_safe_value(v, 0);
+    }
+    id lm = prop_obj(conv, "lastMessage");
+    if (lm) d[@"lastMessage"] = event_message_dict(lm);
+    return d;
+}
+
+static void emit_messages_event(NSString *kind, id cid, id messages, id conversation) {
+    @autoreleasepool {
+        @try {
+            NSMutableDictionary *e = [NSMutableDictionary dictionary];
+            e[@"ts"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0));
+            e[@"kind"] = kind ?: @"";
+            if (cid) e[@"cid"] = json_safe_value(cid, 0);
+            NSDictionary *cd = event_conversation_dict(conversation);
+            if (cd) {
+                e[@"conversation"] = cd;
+                if (!e[@"cid"] && cd[@"conversationId"]) e[@"cid"] = cd[@"conversationId"];
+            }
+            NSMutableArray *items = [NSMutableArray array];
+            if ([messages isKindOfClass:[NSArray class]]) {
+                NSArray *a = (NSArray *)messages;
+                NSUInteger n = MIN(a.count, (NSUInteger)50);
+                for (NSUInteger i = 0; i < n; i++) {
+                    NSDictionary *md = event_message_dict(a[i]);
+                    if (md) [items addObject:md];
+                }
+            } else if (messages) {
+                NSDictionary *md = event_message_dict(messages);
+                if (md) [items addObject:md];
+            }
+            e[@"messages"] = items;
+            write_event_json(e);
+        } @catch (NSException *ex) {
+            log_line(@"[event-json] messages error: %@", ex.reason ?: @"?");
+        }
+    }
+}
+
+static void emit_last_message_event(NSString *kind, id cid, id lastMessage, long long newIndex, BOOL rollback) {
+    @autoreleasepool {
+        @try {
+            NSMutableDictionary *e = [NSMutableDictionary dictionary];
+            e[@"ts"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0));
+            e[@"kind"] = kind ?: @"";
+            if (cid) e[@"cid"] = json_safe_value(cid, 0);
+            NSDictionary *md = event_message_dict(lastMessage);
+            e[@"lastMessage"] = md ?: [NSNull null];
+            e[@"newIndex"] = @(newIndex);
+            e[@"rollback"] = @(rollback ? 1 : 0);
+            write_event_json(e);
+        } @catch (NSException *ex) {
+            log_line(@"[event-json] lastMessage error: %@", ex.reason ?: @"?");
+        }
+    }
+}
+
+static void emit_conversation_event(NSString *kind, id conv, long long index, long long type) {
+    @autoreleasepool {
+        @try {
+            NSMutableDictionary *e = [NSMutableDictionary dictionary];
+            e[@"ts"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0));
+            e[@"kind"] = kind ?: @"";
+            NSDictionary *cd = event_conversation_dict(conv);
+            e[@"conversation"] = cd ?: [NSNull null];
+            if (cd[@"conversationId"]) e[@"cid"] = cd[@"conversationId"];
+            e[@"index"] = @(index);
+            e[@"type"] = @(type);
+            write_event_json(e);
+        } @catch (NSException *ex) {
+            log_line(@"[event-json] conversation error: %@", ex.reason ?: @"?");
+        }
+    }
+}
+
+typedef struct {
+    const char *cls_name;
+    const char *sel_name;
+    const uintptr_t expected_offset;
+} HookSpec;
+
+static const HookSpec kSpecs[] = {
+    {"DTMojoMessageService", "didUpdatedNewMessagesWithCid:newMessages:", 0x131ba50},
+    {"DTConversationModel", "messageService:didUpdatedNewMessagesWithCid:newMessages:", 0x1c689d4},
+    {"DTConversationListModel", "messageService:didUpdatedNewMessagesWithCid:newMessages:", 0x16092c0},
+    {"DTConversationListModel", "addConversation:index:", 0x15fe540},
+    {"DTConversationListModel", "updateConversation:type:index:", 0x1600298},
+    {"DTMojoConversationService", "conversationDidDelete:", 0x2d96ec},
+    {"DTConversationListModel", "conversationService:didDelete:", 0x16032a4},
+    {"DTConversationListModel", "conversationService:conversationDidUpdatedLastMessageWithId:lastMessage:newIndex:rollback:", 0x16019d0},
+    {"DTStreamLineListController", "conversationListModel:didAddedConversation:index:", 0x12d6960},
+    {"DTStreamLineListController", "conversationListModel:didUpdatedConversation:type:index:", 0x12d7a24},
+    {"DTStreamLineListController", "conversationListModel:didDeleteConversation:index:", 0x12d7dd0},
+    {"DTChatConversationListController", "conversationListModel:didAddedConversation:index:", 0x1330aec},
+    {"DTChatConversationListController", "conversationListModel:didUpdatedConversation:type:index:", 0x1330be8},
+    {"DTChatConversationListController", "conversationListModel:didDisbandConversation:index:fromRemote:", 0x1331040},
+    {"DTChatConversationListController", "conversationListModel:didKickOutConversation:index:", 0x13312a4},
+};
+
+#define HOOK_COUNT (sizeof(kSpecs) / sizeof(kSpecs[0]))
+static void *g_orig[HOOK_COUNT];
+static int g_installed[HOOK_COUNT];
+static int g_done = 0;
+
+static uintptr_t find_main_header(void) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "/DingTalk") != NULL && strstr(name, ".app/Contents/MacOS/DingTalk") != NULL) {
+            return (uintptr_t)_dyld_get_image_header(i);
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "/DingTalk") != NULL) {
+            return (uintptr_t)_dyld_get_image_header(i);
+        }
+    }
+    return (uintptr_t)_dyld_get_image_header(0);
+}
+
+static void hook_msg_service(id self, SEL _cmd, id cid, id newMessages) {
+    log_line(@"[event] msg.service cid=%@ newMessages=%@", safe_desc(cid), messages_summary(newMessages));
+    emit_messages_event(@"msg.service", cid, newMessages, nil);
+    ((void (*)(id, SEL, id, id))g_orig[0])(self, _cmd, cid, newMessages);
+}
+
+static void hook_msg_conv_model(id self, SEL _cmd, id service, id cid, id newMessages) {
+    log_line(@"[event] msg.convModel cid=%@ newMessages=%@", safe_desc(cid), messages_summary(newMessages));
+    emit_messages_event(@"msg.convModel", cid, newMessages, prop_obj(self, "conversation"));
+    ((void (*)(id, SEL, id, id, id))g_orig[1])(self, _cmd, service, cid, newMessages);
+}
+
+static void hook_msg_conv_list_model(id self, SEL _cmd, id service, id cid, id newMessages) {
+    log_line(@"[event] msg.convListModel cid=%@ newMessages=%@", safe_desc(cid), messages_summary(newMessages));
+    emit_messages_event(@"msg.convListModel", cid, newMessages, nil);
+    ((void (*)(id, SEL, id, id, id))g_orig[2])(self, _cmd, service, cid, newMessages);
+}
+
+static BOOL hook_add_conv(id self, SEL _cmd, id conv, long long index) {
+    log_line(@"[event] conv.add conversation=%@ index=%lld", conversation_summary(conv), index);
+    emit_conversation_event(@"conv.add", conv, index, 0);
+    return ((BOOL (*)(id, SEL, id, long long))g_orig[3])(self, _cmd, conv, index);
+}
+
+static void hook_update_conv(id self, SEL _cmd, id conv, long long type, long long index) {
+    log_line(@"[event] conv.update conversation=%@ type=%lld index=%lld", conversation_summary(conv), type, index);
+    emit_conversation_event(@"conv.update", conv, index, type);
+    ((void (*)(id, SEL, id, long long, long long))g_orig[4])(self, _cmd, conv, type, index);
+}
+
+static void hook_conversation_did_delete(id self, SEL _cmd, id arg) {
+    log_line(@"[event] conv.conversationDidDelete arg=%@", conversation_summary(arg));
+    ((void (*)(id, SEL, id))g_orig[5])(self, _cmd, arg);
+}
+
+static void hook_list_model_did_delete(id self, SEL _cmd, id service, id cid) {
+    log_line(@"[event] conv.listModelDidDelete cid=%@", safe_desc(cid));
+    ((void (*)(id, SEL, id, id))g_orig[6])(self, _cmd, service, cid);
+}
+
+static void hook_last_message_updated(id self, SEL _cmd, id service, id cid, id lastMessage, long long newIndex, BOOL rollback) {
+    log_line(@"[event] conv.lastMessageUpdated cid=%@ lastMessage=%@ newIndex=%lld rollback=%d",
+             safe_desc(cid), message_summary(lastMessage), newIndex, rollback);
+    emit_last_message_event(@"conv.lastMessageUpdated", cid, lastMessage, newIndex, rollback);
+    ((void (*)(id, SEL, id, id, id, long long, BOOL))g_orig[7])(self, _cmd, service, cid, lastMessage, newIndex, rollback);
+}
+
+static void hook_did_added(id self, SEL _cmd, id model, id conv, long long index) {
+    log_line(@"[event] delegate.added cls=%@ conversation=%@ index=%lld",
+             NSStringFromClass([self class]), conversation_summary(conv), index);
+    ((void (*)(id, SEL, id, id, long long))g_orig[8])(self, _cmd, model, conv, index);
+}
+
+static void hook_did_updated(id self, SEL _cmd, id model, id conv, long long type, long long index) {
+    log_line(@"[event] delegate.updated cls=%@ conversation=%@ type=%lld index=%lld",
+             NSStringFromClass([self class]), conversation_summary(conv), type, index);
+    ((void (*)(id, SEL, id, id, long long, long long))g_orig[9])(self, _cmd, model, conv, type, index);
+}
+
+static void hook_did_deleted(id self, SEL _cmd, id model, id conv, long long index) {
+    log_line(@"[event] delegate.deleted cls=%@ conversation=%@ index=%lld",
+             NSStringFromClass([self class]), conversation_summary(conv), index);
+    ((void (*)(id, SEL, id, id, long long))g_orig[10])(self, _cmd, model, conv, index);
+}
+
+static void hook_chat_added(id self, SEL _cmd, id model, id conv, long long index) {
+    log_line(@"[event] delegate.chat.added cls=%@ conversation=%@ index=%lld",
+             NSStringFromClass([self class]), conversation_summary(conv), index);
+    ((void (*)(id, SEL, id, id, long long))g_orig[11])(self, _cmd, model, conv, index);
+}
+
+static void hook_chat_updated(id self, SEL _cmd, id model, id conv, long long type, long long index) {
+    log_line(@"[event] delegate.chat.updated cls=%@ conversation=%@ type=%lld index=%lld",
+             NSStringFromClass([self class]), conversation_summary(conv), type, index);
+    ((void (*)(id, SEL, id, id, long long, long long))g_orig[12])(self, _cmd, model, conv, type, index);
+}
+
+static void hook_chat_disband(id self, SEL _cmd, id model, id conv, long long index, BOOL fromRemote) {
+    log_line(@"[event] delegate.disband cls=%@ conversation=%@ index=%lld fromRemote=%d",
+             NSStringFromClass([self class]), conversation_summary(conv), index, fromRemote);
+    ((void (*)(id, SEL, id, id, long long, BOOL))g_orig[13])(self, _cmd, model, conv, index, fromRemote);
+}
+
+static void hook_chat_kickout(id self, SEL _cmd, id model, id conv, long long index) {
+    log_line(@"[event] delegate.kickout cls=%@ conversation=%@ index=%lld",
+             NSStringFromClass([self class]), conversation_summary(conv), index);
+    ((void (*)(id, SEL, id, id, long long))g_orig[14])(self, _cmd, model, conv, index);
+}
+
+
+static void try_install_hooks(void) {
+    if (g_done) return;
+    void *impls[HOOK_COUNT] = {
+        (void *)hook_msg_service,
+        (void *)hook_msg_conv_model,
+        (void *)hook_msg_conv_list_model,
+        (void *)hook_add_conv,
+        (void *)hook_update_conv,
+        (void *)hook_conversation_did_delete,
+        (void *)hook_list_model_did_delete,
+        (void *)hook_last_message_updated,
+        (void *)hook_did_added,
+        (void *)hook_did_updated,
+        (void *)hook_did_deleted,
+        (void *)hook_chat_added,
+        (void *)hook_chat_updated,
+        (void *)hook_chat_disband,
+        (void *)hook_chat_kickout,
+    };
+    uintptr_t header = find_main_header();
+    int all_done = 1;
+    for (size_t i = 0; i < HOOK_COUNT; i++) {
+        if (g_installed[i]) continue;
+        Class cls = objc_getClass(kSpecs[i].cls_name);
+        SEL sel = cls ? sel_registerName(kSpecs[i].sel_name) : NULL;
+        Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+        if (!m) { all_done = 0; continue; }
+        IMP imp = method_getImplementation(m);
+        uintptr_t off = (uintptr_t)imp - header;
+        log_line(@"[verify] %@ %@ imp=%p off=0x%lx expected=0x%lx %@",
+                 @(kSpecs[i].cls_name), @(kSpecs[i].sel_name), (void *)imp,
+                 (unsigned long)off, (unsigned long)kSpecs[i].expected_offset,
+                 off == kSpecs[i].expected_offset ? @"MATCH" : @"DIFF");
+        g_orig[i] = (void *)imp;
+        method_setImplementation(m, (IMP)impls[i]);
+        g_installed[i] = 1;
+        log_line(@"[hook] installed %@ %@", @(kSpecs[i].cls_name), @(kSpecs[i].sel_name));
+    }
+    if (all_done) {
+        g_done = 1;
+        log_line(@"[ready] all %zu hooks installed; waiting for events", HOOK_COUNT);
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            try_install_hooks();
+        });
+    }
+}
+
+__attribute__((constructor))
+static void dt_monitor_init(void) {
+    log_line(@"[monitor] loaded pid=%d", getpid());
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        try_install_hooks();
+    });
+}
