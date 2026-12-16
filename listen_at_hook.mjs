@@ -82,17 +82,34 @@ function mentionEntries(value) {
   return [...new Set(out)];
 }
 
+function normalizeMentionName(name) {
+  return String(name).trim().replace(/[（(][^()（）]*[)）]\s*$/u, "").trim();
+}
+
+function mentionNameMatches(entry, name) {
+  const target = normalizeMentionName(name);
+  return !!target && (entry === name || normalizeMentionName(entry) === target);
+}
+
+function textMentionsName(text, name) {
+  if (typeof text !== "string" || !name) return false;
+  const escaped = name.replace(/[.*+?^$()|[\]\\]/gu, "\\$&");
+  return new RegExp(`(?:^|[\\s\\u3000])@${escaped}(?=$|[\\s\\u3000,，:：;；。.!！?？)])`, "u").test(text);
+}
+
 function isAtMe(msg, text, selfOpenIds, selfNames, allowTextAtFallback) {
   const entries = mentionEntries(msg?.atOpenIds);
   if (selfOpenIds.length) {
-    return entries.some(entry => selfOpenIds.some(id => entry === id || entry.includes(id)));
+    return entries.some(entry => selfOpenIds.includes(entry));
+  }
+  if (entries.length > 0) {
+    if (!selfNames.length) return true;
+    return entries.some(entry => selfNames.some(name => mentionNameMatches(entry, name)));
   }
   if (selfNames.length) {
-    if (selfNames.some(name => text.includes(`@${name}`))) return true;
-    return entries.some(entry => selfNames.some(name => entry.includes(name)));
+    if (selfNames.some(name => textMentionsName(text, name))) return true;
   }
-  if (entries.length > 0) return true;
-  if (allowTextAtFallback) return /(?:^|\s)@[^\s@]/.test(text);
+  if (allowTextAtFallback) return /(?:^|[\s\u3000])@[^\s@]/u.test(text);
   return false;
 }
 
@@ -218,9 +235,8 @@ async function main() {
   const listenCids = values.cid?.length ? asStringArray(values.cid, '--cid') : asStringArray(listenerConfig.listenCids, 'listenCids');
   const onlyLogMatched = listenerConfig.onlyLogMatched === true;
   const selfOpenIds = asStringArray(listenerConfig.selfOpenIds, 'selfOpenIds');
+  const selfSenderIds = asStringArray(listenerConfig.selfSenderIds, 'selfSenderIds');
   const selfNames = asStringArray(listenerConfig.selfNames, 'selfNames');
-  const ignoreSenderIds = asStringArray(listenerConfig.ignoreSenderIds, 'ignoreSenderIds');
-  const ignoreSenderNames = asStringArray(listenerConfig.ignoreSenderNames, 'ignoreSenderNames');
   const allowTextAtFallback = listenerConfig.allowTextAtFallback === true;
 
   const baseConfig = { ...bot.validateConfig(rawConfig) };
@@ -290,16 +306,11 @@ async function main() {
       ignored.add(key);
       return;
     }
-    const senderId = msg.senderId !== undefined && msg.senderId !== null ? String(msg.senderId) : '';
+    let senderId = msg.senderId !== undefined && msg.senderId !== null ? String(msg.senderId) : '';
+    if (msg.isSelf === true && (!senderId || senderId === '0') && selfSenderIds.length) {
+      senderId = selfSenderIds[0];
+    }
     const senderName = typeof msg.senderName === 'string' ? msg.senderName : '';
-    if (ignoreSenderIds.includes(senderId) || ignoreSenderNames.includes(senderName)) {
-      ignored.add(key);
-      return;
-    }
-    if (selfOpenIds.includes(senderId) || (senderName && selfNames.includes(senderName))) {
-      ignored.add(key);
-      return;
-    }
 
     seenAccepted.add(key);
     const createdAt = Number(msg.createdAtMsec);
@@ -481,6 +492,21 @@ async function main() {
       const t = event.conversation.title || event.conversation.displayTitle;
       if (c && t) titleByCid.set(String(c), String(t));
     }
+    if (event.kind === 'conv.lastMessageUpdated') {
+      const last = event.lastMessage;
+      if (!last || typeof last !== 'object' || last.isSelf !== true) return;
+      if (!last.messageId || (!last.text && !last.content)) return;
+      const msg = { ...last, conversationId: last.conversationId || event.cid };
+      if (stopRequested || controller.signal.aborted) return;
+      try {
+        await handleMessage(msg, event);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error(`本条消息未完成处理：${JSON.stringify(bot.redactLog(String(error?.message ?? error), baseConfig))}`);
+        }
+      }
+      return;
+    }
     if (event.kind !== 'msg.service' && event.kind !== 'msg.convModel' && event.kind !== 'msg.convListModel') return;
     const messages = Array.isArray(event.messages) ? event.messages : [];
     for (const msg of messages) {
@@ -543,6 +569,7 @@ async function main() {
       await sleep(pollMs);
     }
   } finally {
+    bot.shutdownAnswerWorker?.();
     lock?.close().catch(() => {});
     if (lock) await unlink(lockPath).catch(() => {});
     process.off('SIGINT', stop);

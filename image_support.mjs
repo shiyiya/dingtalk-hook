@@ -7,9 +7,10 @@ import { join, extname, sep } from 'node:path';
 const MAX_IMAGES_PER_MESSAGE = 4;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 15000;
-const RECENT_FILE_WINDOW_MS = 5000;
-const RECENT_POLL_MS = 1500;
-const RECENT_POLL_INTERVAL_MS = 200;
+const RECENT_FILE_BEFORE_MS = 3000;
+const RECENT_FILE_AFTER_MS = 30000;
+const RECENT_POLL_MS = 60000;
+const RECENT_POLL_INTERVAL_MS = 300;
 
 function stringField(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -421,8 +422,8 @@ function timestampFromImageFileName(name) {
 
 async function recentCandidateFiles(accounts, anchorMs) {
   const root = join(homedir(), 'Library', 'Application Support', 'PingDing');
-  const minimum = anchorMs - RECENT_FILE_WINDOW_MS;
-  const maximum = anchorMs + RECENT_FILE_WINDOW_MS;
+  const minimum = anchorMs - RECENT_FILE_BEFORE_MS;
+  const maximum = anchorMs + RECENT_FILE_AFTER_MS;
   const out = [];
   for (const account of accounts) {
     const imageFilesDir = join(root, account, 'ImageFiles');
@@ -480,7 +481,9 @@ async function pickRecentCandidate(info, accounts, anchorMs, excludePaths) {
     const dimensions = readImageDimensions(valid.head);
     if (!dimensions || dimensions.width !== expectedWidth || dimensions.height !== expectedHeight) continue;
     const distance = Math.min(Math.abs(file.mtimeMs - anchorMs), Math.abs(file.birthMs - anchorMs));
-    if (distance > RECENT_FILE_WINDOW_MS) continue;
+    const firstSeen = Math.min(file.mtimeMs, file.birthMs);
+    const lastSeen = Math.max(file.mtimeMs, file.birthMs);
+    if (lastSeen < anchorMs - RECENT_FILE_BEFORE_MS || firstSeen > anchorMs + RECENT_FILE_AFTER_MS) continue;
     if (!best || distance < best.distance ||
         (distance === best.distance && file.mtimeMs > best.mtimeMs)) {
       best = { ...file, distance, valid };
@@ -489,29 +492,28 @@ async function pickRecentCandidate(info, accounts, anchorMs, excludePaths) {
   return best;
 }
 
-async function findRecentCachedImage(info, signal, anchorMs, accounts, excludePaths) {
+async function findCachedImage(info, signal, anchorMs, excludePaths) {
+  const accounts = await accountDirectories();
+  if (!accounts.length) return null;
   const anchor = Number(anchorMs);
-  if (!Number.isFinite(anchor) || anchor <= 0 || !accounts.length) return null;
-  if (!positiveDimension(info.width) || !positiveDimension(info.height)) return null;
   const deadline = Date.now() + RECENT_POLL_MS;
+  const canMatchBySize = Number.isFinite(anchor) && anchor > 0 &&
+    positiveDimension(info.width) && positiveDimension(info.height);
   while (true) {
     if (signal?.aborted) throw signal.reason;
-    const candidate = await pickRecentCandidate(info, accounts, anchor, excludePaths);
-    if (candidate) {
-      await sleep(120, signal);
-      const revalidated = await allowedImageFile(candidate.path);
-      if (revalidated && revalidated.size === candidate.valid.size) return candidate.path;
+    const exact = await findExactCachedImage(info, accounts);
+    if (exact) return exact;
+    if (canMatchBySize) {
+      const candidate = await pickRecentCandidate(info, accounts, anchor, excludePaths);
+      if (candidate) {
+        await sleep(120, signal);
+        const revalidated = await allowedImageFile(candidate.path);
+        if (revalidated && revalidated.size === candidate.valid.size) return candidate.path;
+      }
     }
     if (Date.now() >= deadline) return null;
     await sleep(RECENT_POLL_INTERVAL_MS, signal);
   }
-}
-
-async function findCachedImage(info, signal, anchorMs, excludePaths) {
-  const accounts = await accountDirectories();
-  const exact = await findExactCachedImage(info, accounts);
-  if (exact) return exact;
-  return findRecentCachedImage(info, signal, anchorMs, accounts, excludePaths);
 }
 
 async function downloadImage(url, destinationBase, signal) {
