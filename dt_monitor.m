@@ -88,6 +88,155 @@ static NSString *prop_string(id obj, const char *name) {
     return [v description];
 }
 
+static NSString *clip_preserve_lines(NSString *s, NSUInteger max) {
+    if (!s) return @"";
+    if (s.length > max) return [[s substringToIndex:max] stringByAppendingString:@"..."];
+    return s;
+}
+
+static BOOL is_quote_related_key(NSString *key) {
+    if (!key.length) return NO;
+    NSString *lower = key.lowercaseString;
+    static NSArray<NSString *> *needles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        needles = @[@"quote", @"reply", @"refer", @"origin", @"original", @"source",
+                    @"parent", @"thread", @"citation", @"context", @"history",
+                    @"relate", @"root", @"ref"];
+    });
+    for (NSString *n in needles) {
+        if ([lower containsString:n]) return YES;
+    }
+    return NO;
+}
+
+static NSArray<NSString *> *class_property_names(id obj) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    if (!obj) return names;
+    Class cls = [obj class];
+    int guard = 0;
+    while (cls && cls != [NSObject class] && guard++ < 12) {
+        unsigned int count = 0;
+        objc_property_t *props = class_copyPropertyList(cls, &count);
+        if (props) {
+            for (unsigned int i = 0; i < count; i++) {
+                const char *n = property_getName(props[i]);
+                if (n && n[0]) [names addObject:[NSString stringWithUTF8String:n]];
+            }
+            free(props);
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return names;
+}
+
+static id quote_safe_value(id v, NSUInteger depth) {
+    if (!v || v == (id)[NSNull null]) return [NSNull null];
+    if ([v isKindOfClass:[NSString class]]) return clip_preserve_lines((NSString *)v, 6000);
+    if ([v isKindOfClass:[NSNumber class]]) return v;
+    if ([v isKindOfClass:[NSAttributedString class]]) {
+        return clip_preserve_lines([(NSAttributedString *)v string], 6000) ?: @"";
+    }
+    if ([v isKindOfClass:[NSDate class]]) return @((long long)([(NSDate *)v timeIntervalSince1970] * 1000.0));
+    if ([v isKindOfClass:[NSData class]]) {
+        return [NSString stringWithFormat:@"<NSData %lu bytes>", (unsigned long)[(NSData *)v length]];
+    }
+    if (depth >= 4) return clip([v description], 1000) ?: @"";
+    if ([v isKindOfClass:[NSArray class]]) {
+        NSArray *a = (NSArray *)v;
+        NSMutableArray *out = [NSMutableArray array];
+        NSUInteger n = MIN(a.count, (NSUInteger)20);
+        for (NSUInteger i = 0; i < n; i++) [out addObject:quote_safe_value(a[i], depth + 1)];
+        return out;
+    }
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)v;
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSUInteger i = 0;
+        for (id k in dict) {
+            if (i++ >= 40) break;
+            NSString *key = [k isKindOfClass:[NSString class]] ? k : [k description];
+            if (!key) continue;
+            out[key] = quote_safe_value(dict[k], depth + 1);
+        }
+        return out;
+    }
+    // 被引用消息可能是自定义消息对象：递归提取文字与嵌套 messageContent，其他未知属性保持轻量。
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSString *cls = NSStringFromClass([v class]);
+    if (cls) out[@"cls"] = cls;
+    NSArray<NSString *> *keys = @[@"conversationId", @"messageId", @"localId", @"senderId", @"senderName",
+                                  @"displayName", @"messageType", @"messageContentType", @"createdAtMsec",
+                                  @"updateTS", @"text", @"content", @"displayText", @"markdown", @"summary",
+                                  @"title", @"messageContent", @"extension", @"privateExtension",
+                                  @"replyContent", @"replyText", @"sourceContent", @"sourceText",
+                                  @"quoteMessage", @"quoteContent", @"quoteText", @"quoteMsg",
+                                  @"originMsg", @"originContent", @"originText", @"originMessage",
+                                  @"originalMsg", @"originalText", @"originalContent", @"originalMessage",
+                                  @"replyMessage", @"replyMsg", @"referMessage", @"referMsg",
+                                  @"sourceMessage", @"sourceMsg", @"parentMessage", @"parentMsg",
+                                  @"rootMessage", @"rootMsg"];
+    for (NSString *key in keys) {
+        id pv = prop_obj(v, key.UTF8String);
+        if (!pv) continue;
+        out[key] = quote_safe_value(pv, depth + 1);
+    }
+    for (NSString *name in class_property_names(v)) {
+        if (out[name]) continue;
+        if (!is_quote_related_key(name)) continue;
+        id pv = prop_obj(v, name.UTF8String);
+        if (!pv) continue;
+        out[name] = quote_safe_value(pv, depth + 1);
+    }
+    if (out.count > 1) return out;
+    return clip([v description], 1000) ?: @"";
+}
+
+static NSDictionary *related_props_dict(id obj) {
+    if (!obj) return nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *name in class_property_names(obj)) {
+        if (!is_quote_related_key(name)) continue;
+        id v = prop_obj(obj, name.UTF8String);
+        if (!v) continue;
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] == 0) continue;
+        out[name] = quote_safe_value(v, 0);
+    }
+    return out.count ? out : nil;
+}
+
+static NSDictionary *related_dict_for_value(id v) {
+    if (!v) return nil;
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)v;
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSUInteger i = 0;
+        for (id k in dict) {
+            if (i++ >= 40) break;
+            NSString *key = [k isKindOfClass:[NSString class]] ? k : [k description];
+            if (!key || !is_quote_related_key(key)) continue;
+            out[key] = quote_safe_value(dict[k], 0);
+        }
+        return out.count ? out : nil;
+    }
+    return related_props_dict(v);
+}
+
+static NSDictionary *quote_context_dict(id obj) {
+    if (!obj) return nil;
+    NSMutableDictionary *ctx = [NSMutableDictionary dictionary];
+    NSDictionary *own = related_dict_for_value(obj);
+    if (own) [ctx addEntriesFromDictionary:own];
+    if (![obj isKindOfClass:[NSDictionary class]]) {
+        for (NSString *ck in @[@"extension", @"privateExtension"]) {
+            id container = prop_obj(obj, ck.UTF8String);
+            NSDictionary *related = related_dict_for_value(container);
+            if (related) ctx[ck] = related;
+        }
+    }
+    return ctx.count ? ctx : nil;
+}
+
 static NSString *safe_desc(id obj) {
     if (!obj) return @"nil";
     if ([obj isKindOfClass:[NSString class]]) return [NSString stringWithFormat:@"\"%@\"", clip((NSString *)obj, 200)];
@@ -206,6 +355,7 @@ static NSDictionary *message_content_dict(id mc) {
     if (cls) d[@"cls"] = cls;
     NSArray<NSString *> *keys = @[@"contentType", @"text", @"content", @"displayText",
                                   @"markdown", @"title", @"summary", @"templateId", @"templateData",
+                                  @"replyContent", @"replyText", @"sourceContent", @"sourceText",
                                   @"filePath", @"url", @"mediaId", @"authMediaId", @"fileName",
                                   @"fileType", @"pictureType", @"pictureFileType", @"width", @"height",
                                   @"orientation", @"isEmotion", @"fileId", @"isEncrypt", @"spaceId",
@@ -222,6 +372,8 @@ static NSDictionary *message_content_dict(id mc) {
     }
     NSArray *attachments = custom_attachments_from_content(mc);
     if (attachments) d[@"attachments"] = attachments;
+    NSDictionary *mcRelated = quote_context_dict(mc);
+    if (mcRelated) d[@"quoteContext"] = mcRelated;
     // 图片原始数据可能很大，只记录长度，避免事件 JSONL 膨胀。
     NSString *pictureData = prop_string(mc, "pictureData");
     if (pictureData.length > 0) d[@"pictureDataLength"] = @(pictureData.length);
@@ -233,6 +385,14 @@ static NSString *extract_message_text(id msg) {
     if (mc) {
         NSArray<NSString *> *keys = @[@"text", @"displayText", @"content", @"markdown", @"summary", @"title"];
         for (NSString *key in keys) {
+            id v = prop_obj(mc, key.UTF8String);
+            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) return (NSString *)v;
+            if ([v isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)v string].length > 0) {
+                return [(NSAttributedString *)v string];
+            }
+        }
+        NSArray<NSString *> *replyKeys = @[@"replyContent", @"replyText", @"displayContent", @"plainText"];
+        for (NSString *key in replyKeys) {
             id v = prop_obj(mc, key.UTF8String);
             if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) return (NSString *)v;
             if ([v isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)v string].length > 0) {
@@ -272,6 +432,16 @@ static NSDictionary *event_message_dict(id msg) {
         d[@"text"] = text;
         if (!d[@"content"]) d[@"content"] = text;
     }
+    NSDictionary *msgRelated = quote_context_dict(msg);
+    NSMutableDictionary *ctx = msgRelated ? [msgRelated mutableCopy] : [NSMutableDictionary dictionary];
+    for (NSString *nestedKey in @[@"dingMessage", @"localExtras"]) {
+        id nested = prop_obj(msg, nestedKey.UTF8String);
+        if (!nested) continue;
+        NSDictionary *related = [nested isKindOfClass:[NSDictionary class]]
+            ? related_dict_for_value(nested) : quote_context_dict(nested);
+        if (related) ctx[nestedKey] = related;
+    }
+    if (ctx.count) d[@"quoteContext"] = ctx;
     return d;
 }
 

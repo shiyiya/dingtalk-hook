@@ -27,6 +27,22 @@ function asStringArray(value, name) {
   return value.map(item => item.trim());
 }
 
+function attachmentText(mc) {
+  const attachments = mc && Array.isArray(mc.attachments) ? mc.attachments : [];
+  for (const attachment of attachments) {
+    if (!attachment || typeof attachment !== 'object') continue;
+    let ext = attachment.extension;
+    if (typeof ext === 'string') {
+      try { ext = JSON.parse(ext); } catch { ext = null; }
+    }
+    if (!ext || typeof ext !== 'object' || Array.isArray(ext)) continue;
+    for (const key of ['replyContent', 'replyText', 'title', 'desc', 'description']) {
+      if (typeof ext[key] === 'string' && ext[key].trim()) return ext[key];
+    }
+  }
+  return '';
+}
+
 function messageText(msg) {
   if (!msg || typeof msg !== 'object') return '';
   if (typeof msg.text === 'string' && msg.text) return msg.text;
@@ -36,6 +52,8 @@ function messageText(msg) {
     for (const key of ['text', 'displayText', 'content', 'markdown', 'summary', 'title']) {
       if (typeof mc[key] === 'string' && mc[key]) return mc[key];
     }
+    const attached = attachmentText(mc);
+    if (attached) return attached;
   }
   return '';
 }
@@ -324,14 +342,16 @@ async function main() {
       let draftLog;
       if (updateCommand) {
         let result;
+        const quotedText = bot.extractQuotedMessageText(msg);
         let material = updateCommand.material;
+        if (quotedText) material = material ? `${material}\n\n[被回复的消息原文]\n${quotedText}` : `[被回复的消息原文]\n${quotedText}`;
         if (imageText) material = material ? `${material}\n\n[图片识别内容]\n${imageText}` : `[图片识别内容]\n${imageText}`;
         const hasMaterial = !!material.trim() || imageResult.paths.length > 0;
         if (!bot.canUpdateKnowledge(message, effectiveConfig)) {
           reply = '无更新知识库权限，请联系管理员将你的钉钉发送者 ID 或昵称加入白名单。';
           result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowIds/knowledgeUpdateAllowNames 白名单' };
         } else if (!hasMaterial) {
-          reply = '请在“更新知识库”后提供需要更新的内容。';
+          reply = '请在“更新知识库”后提供需要更新的内容，或回复/引用一条问答消息。';
           result = { updated: false, reason: '缺少更新内容' };
         } else {
           try {
@@ -349,7 +369,8 @@ async function main() {
         bot.validateReply(reply);
         console.log(JSON.stringify({
           type: 'knowledge_update', cid, messageId: message.messageId, sender: message.sender,
-          ...(hasImages ? { imageCount: imageResult.paths.length } : {}), ...result,
+          ...(hasImages ? { imageCount: imageResult.paths.length } : {}),
+          hasQuotedContext: !!quotedText, quotedLength: quotedText.length, ...result,
         }));
         draftLog = {
           type: 'draft', kind: 'knowledge_update', cid, title, messageId: message.messageId,
