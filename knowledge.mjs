@@ -813,8 +813,8 @@ export async function submitReply(message, text, config, state, path, signal, re
   const question = rawQuestion.length > 800 ? `${rawQuestion.slice(0, 797)}...` : rawQuestion;
   const senderLabel = typeof message.sender === 'string'
     ? message.sender.replace(/\s+/gu, ' ').trim().slice(0, 100) : '';
-  const senderUserId = typeof message.senderUserId === 'string' ? message.senderUserId.trim() : '';
-  const mentionId = senderUserId && /^[A-Za-z0-9_.@-]+$/.test(senderUserId) ? senderUserId : '';
+  const senderMentionId = typeof message.senderMentionId === 'string' ? message.senderMentionId.trim() : '';
+  const mentionId = senderMentionId && /^[A-Za-z0-9_.@-]+$/.test(senderMentionId) ? senderMentionId : '';
   const mention = mentionId ? `@${mentionId}\n\n` : (senderLabel ? `@${senderLabel}\n\n` : '');
   const content = validateReply(`${mention}问题：${question}\n\n--------------------\n\n${text}`);
   const payload = { msgtype: 'text', text: { content } };

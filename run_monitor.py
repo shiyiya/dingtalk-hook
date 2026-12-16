@@ -324,6 +324,7 @@ def main():
     parser.add_argument("--log", default="/tmp/dt_monitor.log")
     parser.add_argument("--events", default="/tmp/dt_monitor.events.jsonl", help="结构化事件 JSONL 输出路径")
     parser.add_argument("--names", default="/tmp/dt_monitor.names.jsonl", help="发送者昵称解析结果 JSONL 输出路径")
+    parser.add_argument("--images", default="/tmp/dt_monitor.images.jsonl", help="主动下载图片结果 JSONL 输出路径")
     parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 onlyLogMatched/listenCids 的配置文件")
     parser.add_argument("--keep-copy", action="store_true", help="退出后保留临时副本")
     parser.add_argument("-y", "--yes", action="store_true", help="检测到上一次运行时直接结束，不再询问")
@@ -372,6 +373,7 @@ def main():
         env["DT_MONITOR_LOG"] = args.log
         env["DT_MONITOR_EVENTS"] = args.events
         env["DT_MONITOR_NAMES"] = args.names
+        env["DT_MONITOR_IMAGES"] = args.images
 
         log_path = Path(args.log)
         if log_path.exists():
@@ -382,6 +384,9 @@ def main():
         names_path = Path(args.names)
         if names_path.exists():
             names_path.unlink()
+        images_path = Path(args.images)
+        if images_path.exists():
+            images_path.unlink()
         child_log = log_path.with_name(log_path.stem + ".child.log")
         if child_log.exists():
             child_log.unlink()

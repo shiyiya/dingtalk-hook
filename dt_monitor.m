@@ -15,6 +15,282 @@ static FILE *g_log = NULL;
 static FILE *g_events = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static void log_line(NSString *fmt, ...);
+static NSString *clip(NSString *s, NSUInteger max);
+static NSString *prop_string(id obj, const char *name);
+
+static FILE *g_images = NULL;
+static NSMutableSet<NSString *> *g_image_seen = nil;
+static dispatch_queue_t g_image_queue = NULL;
+
+static void append_image_record(NSDictionary *entry) {
+    if (!entry) return;
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
+    if (!data) return;
+    pthread_mutex_lock(&g_lock);
+    if (!g_images) {
+        const char *env = getenv("DT_MONITOR_IMAGES");
+        const char *path = (env && env[0]) ? env : "/tmp/dt_monitor.images.jsonl";
+        g_images = fopen(path, "a");
+    }
+    if (g_images) {
+        fwrite(data.bytes, 1, data.length, g_images);
+        fputc('\n', g_images);
+        fflush(g_images);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void image_add_unique(NSMutableArray<NSString *> *arr, NSString *value) {
+    if (!value.length) return;
+    if (![arr containsObject:value]) [arr addObject:value];
+}
+
+static void scan_image_value(id v, NSMutableArray<NSString *> *auths, NSMutableArray<NSString *> *mediaIds, int depth);
+
+static void scan_image_string(NSString *raw, NSMutableArray<NSString *> *auths, NSMutableArray<NSString *> *mediaIds, int depth) {
+    if (!raw.length || depth > 24) return;
+    NSString *t = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!t.length) return;
+    if (t.length <= 200000 && ([t hasPrefix:@"{"] || [t hasPrefix:@"["])) {
+        NSData *data = [t dataUsingEncoding:NSUTF8StringEncoding];
+        if (data) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if (parsed) {
+                scan_image_value(parsed, auths, mediaIds, depth + 1);
+                return;
+            }
+        }
+    }
+    if (t.length < 8 || t.length > 512) return;
+    if ([t rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound) return;
+    NSString *value = t;
+    if ([value hasPrefix:@"mediaId://"]) value = [value substringFromIndex:[@"mediaId://" length]];
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+                               @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@$-.+="];
+    if ([value rangeOfCharacterFromSet:[allowed invertedSet]].location != NSNotFound) return;
+    if ([value hasPrefix:@"$"] && value.length >= 16) {
+        image_add_unique(auths, value);
+    } else if ([value hasPrefix:@"@"] && value.length >= 8) {
+        image_add_unique(mediaIds, value);
+    }
+}
+
+static void scan_image_value(id v, NSMutableArray<NSString *> *auths, NSMutableArray<NSString *> *mediaIds, int depth) {
+    if (!v || depth > 24) return;
+    if ([v isKindOfClass:[NSString class]]) {
+        scan_image_string((NSString *)v, auths, mediaIds, depth);
+        return;
+    }
+    if ([v isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)v) scan_image_value(item, auths, mediaIds, depth + 1);
+        return;
+    }
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)v;
+        for (id k in dict) {
+            NSString *key = [k isKindOfClass:[NSString class]] ? (NSString *)k : [k description];
+            id val = dict[k];
+            if ([key.lowercaseString containsString:@"authmedia"] && [val isKindOfClass:[NSString class]]) {
+                NSString *s = [(NSString *)val stringByTrimmingCharactersInSet:
+                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (s.length >= 8) image_add_unique(auths, s);
+            }
+            scan_image_value(val, auths, mediaIds, depth + 1);
+        }
+    }
+}
+
+static NSString *sniff_image_ext(NSData *data) {
+    if (!data || data.length < 4) return nil;
+    const unsigned char *b = (const unsigned char *)data.bytes;
+    if (data.length >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4e && b[3] == 0x47) return @"png";
+    if (b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) return @"jpg";
+    if (data.length >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return @"gif";
+    if (data.length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' &&
+        b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return @"webp";
+    if (b[0] == 'B' && b[1] == 'M') return @"bmp";
+    return nil;
+}
+
+static NSString *normalize_url_string(id obj) {
+    if (!obj) return nil;
+    NSString *s = nil;
+    if ([obj isKindOfClass:[NSURL class]]) s = [(NSURL *)obj absoluteString];
+    else if ([obj isKindOfClass:[NSString class]]) s = (NSString *)obj;
+    else if ([obj respondsToSelector:@selector(absoluteString)]) s = [(NSURL *)obj absoluteString];
+    if (!s.length) return nil;
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([s hasPrefix:@"//"]) s = [@"https:" stringByAppendingString:s];
+    return s.length ? s : nil;
+}
+
+static NSData *sync_fetch_http(NSString *urlString, long *statusOut) {
+    if (statusOut) *statusOut = 0;
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url || !url.scheme.length) return nil;
+    if (![url.scheme isEqualToString:@"http"] && ![url.scheme isEqualToString:@"https"]) return nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *result = nil;
+    __block long status = 0;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestUseProtocolCachePolicy
+                                                   timeoutInterval:12.0];
+    req.HTTPMethod = @"GET";
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                status = (long)[(NSHTTPURLResponse *)response statusCode];
+            }
+            if (!error && data.length > 0 && data.length <= 20 * 1024 * 1024) {
+                result = data;
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC))) != 0) {
+        [task cancel];
+        status = -1;
+    }
+    if (statusOut) *statusOut = status;
+    return result;
+}
+
+static void download_active_image(NSString *mediaId, NSString *authMediaId, NSString *cid, long long mid) {
+    @autoreleasepool {
+        NSString *m = mediaId ?: @"";
+        NSString *a = authMediaId ?: @"";
+        NSString *c = cid ?: @"";
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        Class util = NSClassFromString(@"DTMojoUtil");
+        if (util) {
+            SEL selIM = NSSelectorFromString(@"IMImageHttpURLFromMediaId:authMediaId:cid:mid:imageMode:");
+            if (class_getClassMethod(util, selIM)) {
+                for (long long mode = 0; mode <= 2; mode++) {
+                    @try {
+                        id u = ((id (*)(id, SEL, id, id, id, long long, long long))objc_msgSend)(
+                            (id)util, selIM, m, a, c, mid, mode);
+                        NSString *us = normalize_url_string(u);
+                        if (us && ![candidates containsObject:us]) [candidates addObject:us];
+                    } @catch (NSException *ex) {
+                        log_line(@"[image] url gen(IM) failed reason=%@", ex.reason ?: @"?");
+                    }
+                }
+            }
+            SEL selHttp = NSSelectorFromString(@"httpURLFromMediaId:authMediaId:imageMode:");
+            if (class_getClassMethod(util, selHttp)) {
+                for (long long mode = 0; mode <= 2; mode++) {
+                    @try {
+                        id u = ((id (*)(id, SEL, id, id, long long))objc_msgSend)(
+                            (id)util, selHttp, m, a, mode);
+                        NSString *us = normalize_url_string(u);
+                        if (us && ![candidates containsObject:us]) [candidates addObject:us];
+                    } @catch (NSException *ex) {
+                        log_line(@"[image] url gen(http) failed reason=%@", ex.reason ?: @"?");
+                    }
+                }
+            }
+            if (a.length) {
+                SEL selCS = NSSelectorFromString(@"CSpaceImageHttpURLFromAuthMediaId:");
+                if (class_getClassMethod(util, selCS)) {
+                    @try {
+                        id u = ((id (*)(id, SEL, id))objc_msgSend)((id)util, selCS, a);
+                        NSString *us = normalize_url_string(u);
+                        if (us && ![candidates containsObject:us]) [candidates addObject:us];
+                    } @catch (NSException *ex) {
+                        log_line(@"[image] url gen(CSpace) failed reason=%@", ex.reason ?: @"?");
+                    }
+                }
+            }
+        }
+        if (!candidates.count) {
+            log_line(@"[image] no download url media=%@ auth=%@", clip(m, 24), clip(a, 24));
+            return;
+        }
+        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dt_monitor_images"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES
+                                                      attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
+        NSData *bestData = nil;
+        NSString *bestExt = nil;
+        NSUInteger validCount = 0;
+        for (NSString *urlString in candidates) {
+            long status = 0;
+            NSData *data = sync_fetch_http(urlString, &status);
+            NSString *ext = sniff_image_ext(data);
+            if (!data.length || !ext) continue;
+            validCount += 1;
+            if (!bestData || data.length > bestData.length) {
+                bestData = data;
+                bestExt = ext;
+            }
+        }
+        if (!bestData) {
+            log_line(@"[image] fetch failed all=%lu media=%@ auth=%@",
+                     (unsigned long)candidates.count, clip(m, 24), clip(a, 24));
+            return;
+        }
+        NSString *fileName = [[[NSUUID UUID] UUIDString] stringByAppendingPathExtension:bestExt];
+        NSString *path = [dir stringByAppendingPathComponent:fileName];
+        NSError *werr = nil;
+        if (![bestData writeToFile:path options:NSDataWritingAtomic error:&werr]) {
+            log_line(@"[image] write failed reason=%@", werr.localizedDescription ?: @"?");
+            return;
+        }
+        [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @(0600)}
+                                         ofItemAtPath:path error:nil];
+        NSMutableDictionary *rec = [NSMutableDictionary dictionary];
+        rec[@"ts"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0));
+        rec[@"cid"] = c;
+        rec[@"messageId"] = @(mid);
+        rec[@"mediaId"] = m;
+        rec[@"authMediaId"] = a;
+        rec[@"path"] = path;
+        rec[@"bytes"] = @(bestData.length);
+        append_image_record(rec);
+        log_line(@"[image] downloaded ext=%@ bytes=%lu valid=%lu media=%@ auth=%@ path=%@",
+                 bestExt, (unsigned long)bestData.length, (unsigned long)validCount,
+                 clip(m, 24), clip(a, 32), path);
+    }
+}
+
+static void schedule_active_image_downloads(NSDictionary *eventDict, id msg) {
+    if (!eventDict || !msg) return;
+    NSMutableArray<NSString *> *auths = [NSMutableArray array];
+    NSMutableArray<NSString *> *mediaIds = [NSMutableArray array];
+    scan_image_value(eventDict, auths, mediaIds, 0);
+    if (!auths.count && !mediaIds.count) return;
+    NSString *cid = prop_string(msg, "conversationId") ?: @"";
+    NSString *midStr = prop_string(msg, "messageId") ?: @"0";
+    long long mid = [midStr longLongValue];
+    NSArray<NSString *> *authList = auths.count ? auths : @[@""];
+    NSArray<NSString *> *mediaList = mediaIds.count ? mediaIds : @[@""];
+    NSUInteger scheduled = 0;
+    for (NSString *a in authList) {
+        for (NSString *m in mediaList) {
+            if (scheduled >= 4) break;
+            if (!a.length && !m.length) continue;
+            NSString *key = [NSString stringWithFormat:@"%@|%@", a, m];
+            pthread_mutex_lock(&g_lock);
+            if (!g_image_seen) g_image_seen = [NSMutableSet set];
+            BOOL seen = [g_image_seen containsObject:key];
+            if (!seen) [g_image_seen addObject:key];
+            pthread_mutex_unlock(&g_lock);
+            if (seen) continue;
+            scheduled += 1;
+            if (!g_image_queue) {
+                g_image_queue = dispatch_queue_create("com.qoder.dtmonitor.image", DISPATCH_QUEUE_SERIAL);
+            }
+            NSString *aa = [a copy];
+            NSString *mm = [m copy];
+            dispatch_async(g_image_queue, ^{
+                download_active_image(mm, aa, cid, mid);
+            });
+        }
+        if (scheduled >= 4) break;
+    }
+}
+
 static void log_line(NSString *fmt, ...) {
     if (!g_log) {
         const char *env = getenv("DT_MONITOR_LOG");
@@ -440,7 +716,7 @@ static void write_sender_identity(NSString *senderId, NSString *key, NSString *v
     pthread_mutex_unlock(&g_lock);
 }
 
-static NSString *sender_dingtalk_id_from_contact(NSString *senderId) {
+static NSString *sender_mention_id_from_contact(NSString *senderId) {
     Class csc = NSClassFromString(@"DTMojoContactService");
     SEL sharedSel = NSSelectorFromString(@"sharedService");
     SEL profileSel = NSSelectorFromString(@"getUserProfileWithId:");
@@ -452,15 +728,23 @@ static NSString *sender_dingtalk_id_from_contact(NSString *senderId) {
         if (uidNum <= 0) return nil;
         id profile = ((id (*)(id, SEL, long long))objc_msgSend)(svc, profileSel, uidNum);
         if (!profile) return nil;
-        Ivar iv = class_getInstanceVariable([profile class], "_dingTalkId");
-        if (!iv) return nil;
-        id value = object_getIvar(profile, iv);
-        if (![value isKindOfClass:[NSString class]]) return nil;
-        NSString *dingTalkId = [(NSString *)value stringByTrimmingCharactersInSet:
-                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        return dingTalkId.length ? dingTalkId : nil;
+        SEL extSel = NSSelectorFromString(@"extension");
+        if (![profile respondsToSelector:extSel]) return nil;
+        id extObj = ((id (*)(id, SEL))objc_msgSend)(profile, extSel);
+        if (![extObj isKindOfClass:[NSString class]]) return nil;
+        NSData *extData = [(NSString *)extObj dataUsingEncoding:NSUTF8StringEncoding];
+        if (!extData.length) return nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:extData options:0 error:nil];
+        if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+        NSDictionary *ext = (NSDictionary *)parsed;
+        id staffId = ext[@"exclusive"][@"staffId"];
+        if (![staffId isKindOfClass:[NSString class]]) staffId = ext[@"staffId"];
+        if (![staffId isKindOfClass:[NSString class]]) return nil;
+        NSString *mentionId = [(NSString *)staffId stringByTrimmingCharactersInSet:
+                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        return mentionId.length ? mentionId : nil;
     } @catch (NSException *ex) {
-        log_line(@"[identity] profile lookup failed uid=%@ reason=%@", senderId, ex.reason ?: @"?");
+        log_line(@"[identity] mention lookup failed uid=%@ reason=%@", senderId, ex.reason ?: @"?");
         return nil;
     }
 }
@@ -488,11 +772,11 @@ static void resolve_sender_name_async(NSString *senderId) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             if (needUserId) {
-                NSString *dingTalkId = sender_dingtalk_id_from_contact(uid);
-                if (dingTalkId.length) {
-                    write_sender_identity(uid, @"userId", dingTalkId);
+                NSString *mentionId = sender_mention_id_from_contact(uid);
+                if (mentionId.length) {
+                    write_sender_identity(uid, @"mentionId", mentionId);
                     pthread_mutex_lock(&g_name_lock);
-                    g_sender_userids[uid] = dingTalkId;
+                    g_sender_userids[uid] = mentionId;
                     pthread_mutex_unlock(&g_name_lock);
                 }
             }
@@ -563,6 +847,7 @@ static NSDictionary *event_message_dict(id msg) {
         if (related) ctx[nestedKey] = related;
     }
     if (ctx.count) d[@"quoteContext"] = ctx;
+    schedule_active_image_downloads(d, msg);
     return d;
 }
 
@@ -736,10 +1021,46 @@ static void hook_list_model_did_delete(id self, SEL _cmd, id service, id cid) {
     ((void (*)(id, SEL, id, id))g_orig[6])(self, _cmd, service, cid);
 }
 
+static id resolve_full_message_for_last(id cid, id lastMessage) {
+    if (!cid || !lastMessage) return nil;
+    NSString *midStr = prop_string(lastMessage, "messageId");
+    long long mid = midStr.length ? [midStr longLongValue] : 0;
+    if (mid <= 0) return nil;
+    Class cls = NSClassFromString(@"DTMojoMessageService");
+    SEL sharedSel = NSSelectorFromString(@"sharedService");
+    SEL getSel = NSSelectorFromString(@"getMessage:mid:");
+    if (!cls || !class_getClassMethod(cls, sharedSel) || !class_getInstanceMethod(cls, getSel)) return nil;
+    @try {
+        id svc = ((id (*)(id, SEL))objc_msgSend)((id)cls, sharedSel);
+        if (!svc) return nil;
+        id msg = ((id (*)(id, SEL, id, long long))objc_msgSend)(svc, getSel, cid, mid);
+        if (!msg) return nil;
+        NSString *localId = prop_string(msg, "localId");
+        if (!localId.length) return nil;
+        return msg;
+    } @catch (NSException *ex) {
+        log_line(@"[event] lastMessage resolve failed cid=%@ mid=%lld reason=%@",
+                 safe_desc(cid), mid, ex.reason ?: @"?");
+        return nil;
+    }
+}
+
 static void hook_last_message_updated(id self, SEL _cmd, id service, id cid, id lastMessage, long long newIndex, BOOL rollback) {
     log_line(@"[event] conv.lastMessageUpdated cid=%@ lastMessage=%@ newIndex=%lld rollback=%d",
              safe_desc(cid), message_summary(lastMessage), newIndex, rollback);
-    emit_last_message_event(@"conv.lastMessageUpdated", cid, lastMessage, newIndex, rollback);
+    id fullMessage = nil;
+    id selfFlag = prop_obj(lastMessage, "isSelf");
+    if ([selfFlag respondsToSelector:@selector(boolValue)] && [selfFlag boolValue]) {
+        fullMessage = resolve_full_message_for_last(cid, lastMessage);
+    }
+    if (fullMessage) {
+        log_line(@"[event] lastMessage resolved full cid=%@ localId=%@ messageId=%@",
+                 safe_desc(cid), prop_string(fullMessage, "localId") ?: @"?",
+                 prop_string(fullMessage, "messageId") ?: @"?");
+        emit_messages_event(@"msg.service", cid, @[fullMessage], nil);
+    } else {
+        emit_last_message_event(@"conv.lastMessageUpdated", cid, lastMessage, newIndex, rollback);
+    }
     ((void (*)(id, SEL, id, id, id, long long, BOOL))g_orig[7])(self, _cmd, service, cid, lastMessage, newIndex, rollback);
 }
 
@@ -784,6 +1105,7 @@ static void hook_chat_kickout(id self, SEL _cmd, id model, id conv, long long in
              NSStringFromClass([self class]), conversation_summary(conv), index);
     ((void (*)(id, SEL, id, id, long long))g_orig[14])(self, _cmd, model, conv, index);
 }
+
 
 
 static void try_install_hooks(void) {

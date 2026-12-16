@@ -127,8 +127,8 @@ function eventMessageKey(cid, msg, text) {
   const rawId = msg?.messageId;
   const id = rawId !== undefined && rawId !== null && String(rawId) !== '0' ? String(rawId) : '';
   const localId = msg?.localId ? String(msg.localId) : '';
-  if (id) return `${cid}\u0000${id}`;
   if (localId) return `${cid}\u0000local:${localId}`;
+  if (id) return `${cid}\u0000${id}`;
   return `${cid}\u0000hash:${createHash('sha256').update(JSON.stringify([
     msg?.senderId ?? null, msg?.createdAtMsec ?? null, text, msg?.messageType ?? null,
   ])).digest('hex')}`;
@@ -207,9 +207,9 @@ async function readSenderIdentityMap(namesPath) {
     try {
       const entry = JSON.parse(trimmed);
       if (!entry || typeof entry.senderId !== 'string') continue;
-      const current = map.get(entry.senderId) || { name: '', userId: '' };
+      const current = map.get(entry.senderId) || { name: '', mentionId: '' };
       if (typeof entry.name === 'string' && entry.name.trim()) current.name = entry.name.trim();
-      if (typeof entry.userId === 'string' && entry.userId.trim()) current.userId = entry.userId.trim();
+      if (typeof entry.mentionId === 'string' && entry.mentionId.trim()) current.mentionId = entry.mentionId.trim();
       map.set(entry.senderId, current);
     } catch {
       // 忽略尚未写完整的行
@@ -221,17 +221,21 @@ async function readSenderIdentityMap(namesPath) {
 const senderIdentityCache = new Map();
 
 async function lookupSenderIdentity(namesPath, senderId, timeoutMs = 1500) {
-  if (!senderId || senderId === '0') return { name: '', userId: '' };
+  if (!senderId || senderId === '0') return { name: '', mentionId: '' };
   if (senderIdentityCache.has(senderId)) return senderIdentityCache.get(senderId);
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const map = await readSenderIdentityMap(namesPath);
     const identity = map.get(senderId);
-    if (identity && identity.name && identity.userId) {
+    if (identity && identity.name && identity.mentionId) {
       senderIdentityCache.set(senderId, identity);
       return identity;
     }
-    if (Date.now() >= deadline) return identity || { name: '', userId: '' };
+    if (Date.now() >= deadline) {
+      const resolved = identity || { name: '', mentionId: '' };
+      if (resolved.name) senderIdentityCache.set(senderId, resolved);
+      return resolved;
+    }
     await sleep(100);
   }
 }
@@ -241,6 +245,7 @@ async function main() {
     config: { type: 'string', default: resolve(workspace, 'config.jsonc') },
     events: { type: 'string', default: '/tmp/dt_monitor.events.jsonl' },
     names: { type: 'string', default: '/tmp/dt_monitor.names.jsonl' },
+    images: { type: 'string', default: process.env.DT_MONITOR_IMAGES || '/tmp/dt_monitor.images.jsonl' },
     cid: { type: 'string', multiple: true },
     send: { type: 'boolean', default: false },
     once: { type: 'boolean', default: false },
@@ -258,6 +263,7 @@ async function main() {
     console.log('  --filter-only 只输出筛选结果，不调用 qodercli、不发送；--once 处理一条消息后退出。');
     console.log('  --from-start 从事件文件开头读取（默认只处理启动后的新事件）。');
     console.log('  --config 指定统一配置文件（默认同目录 config.jsonc）。');
+    console.log('  --images 指定主动下载图片结果文件（默认 /tmp/dt_monitor.images.jsonl）。');
     return;
   }
 
@@ -376,7 +382,7 @@ async function main() {
       content: contentText,
       sender: senderName || senderId,
       senderId,
-      senderUserId: identity.userId || '',
+      senderMentionId: identity.mentionId || '',
       occurredAt,
       conversationTitle: title,
       hasImage: hasImages,
@@ -417,7 +423,11 @@ async function main() {
     let imageDescription = '';
     if (hasImages) {
       try {
-        imageResult = await imageSupport.resolveImages(imageInfos, controller.signal, { anchorMs: occurredAt });
+        imageResult = await imageSupport.resolveImages(imageInfos, controller.signal, {
+          anchorMs: occurredAt,
+          messageId: message.messageId,
+          imagesPath: resolve(values.images),
+        });
       } catch (error) {
         if (controller.signal.aborted) throw error;
         imageResult.errors.push(String(error?.message ?? error).slice(0, 200));

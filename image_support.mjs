@@ -1,5 +1,5 @@
 // 从 hook 事件中的图片消息提取图片信息，并安全获取本地图片文件用于 qodercli 识别。
-import { open, lstat, readdir, mkdtemp, copyFile, writeFile, rm, realpath } from 'node:fs/promises';
+import { open, lstat, readdir, readFile, mkdtemp, copyFile, writeFile, rm, realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir, homedir } from 'node:os';
 import { join, extname, sep } from 'node:path';
@@ -11,6 +11,8 @@ const RECENT_FILE_BEFORE_MS = 3000;
 const RECENT_FILE_AFTER_MS = 30000;
 const RECENT_POLL_MS = 60000;
 const RECENT_POLL_INTERVAL_MS = 300;
+const ACTIVE_WAIT_MS = 12000;
+const ACTIVE_POLL_MS = 150;
 
 function stringField(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -516,6 +518,45 @@ async function findCachedImage(info, signal, anchorMs, excludePaths) {
   }
 }
 
+async function findActiveDownloadedImage(info, imagesPath, signal, messageId) {
+  if (!imagesPath) return null;
+  const keys = cacheLookupKeys(info);
+  const keysSet = new Set(keys);
+  const expectedMessageId = messageId !== undefined && messageId !== null ? String(messageId) : '';
+  if (!keysSet.size && !expectedMessageId) return null;
+  const deadline = Date.now() + ACTIVE_WAIT_MS;
+  while (true) {
+    if (signal?.aborted) throw signal.reason;
+    let text = '';
+    try {
+      text = await readFile(imagesPath, 'utf8');
+    } catch {
+      text = '';
+    }
+    const lines = text.split(/\r?\n/u).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      let record;
+      try {
+        record = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      if (!record || typeof record !== 'object') continue;
+      const recordKeys = [record.mediaId, record.authMediaId].map(stringField).filter(Boolean);
+      const keyMatched = recordKeys.some(key => keysSet.has(key));
+      const messageMatched = expectedMessageId && String(record.messageId ?? '') === expectedMessageId;
+      if (!keyMatched && !(messageMatched && !keysSet.size)) continue;
+      if (messageMatched && keysSet.size && !keyMatched) continue;
+      const path = stringField(record.path);
+      if (!path) continue;
+      const valid = await allowedImageFile(path);
+      if (valid) return valid.path;
+    }
+    if (Date.now() >= deadline) return null;
+    await sleep(ACTIVE_POLL_MS, signal);
+  }
+}
+
 async function downloadImage(url, destinationBase, signal) {
   if (!/^https?:\/\//iu.test(url)) throw new Error('图片地址不是 http(s) 地址');
   const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
@@ -557,6 +598,9 @@ export async function resolveImages(images, signal, options = {}) {
       const info = list[index];
       try {
         let local = await findLocalImage(info);
+        if (!local) {
+          local = await findActiveDownloadedImage(info, options?.imagesPath, signal, options?.messageId);
+        }
         if (!local) local = await findCachedImage(info, signal, anchorMs, usedPaths);
         if (local) {
           const realLocal = await realpath(local);
