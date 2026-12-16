@@ -83,6 +83,7 @@ python3 run_reply.py --draft  # 只生成草稿，不发送
 3. 填写 `config.jsonc` 的 `listenCids`、`replyTargets`；如需只响应 @ 自己，再填 `selfOpenIds` 或 `selfNames`（留空时匹配任意带 @ 元数据的消息）。知识库与 webhook 配置同样在 `config.jsonc` 中。
 4. 仅生成草稿（不发送）：`node listen_at_hook.mjs --cid <群cid>`；确认草稿内容正常后，用 `node listen_at_hook.mjs --cid <群cid> --send` 自动回复。`replyTargets` 为数组，每项包含 `cid`、`webhookToken`、`webhookSecret`；每个群需要各自的群机器人 webhook（token 绑定单个群），可配置多个群。
 5. 常用选项：`--once` 处理一条后退出；`--from-start` 从事件文件开头读取；`--filter-only` 只筛选不调用 qodercli；`--config <路径>` 指定统一配置文件（默认 `config.jsonc`）。配置 `onlyLogMatched: true` 时终端日志只显示命中 `listenCids` 的事件。`config.jsonc` 包含密钥，已加入 `.gitignore`。
+6. 知识库更新：白名单 `knowledgeUpdateAllowIds` / `knowledgeUpdateAllowNames` 命中任一即可发送包含“更新知识库”的群消息，系统调用 qodercli 分析消息内容并更新本地 `knowledge.md`（保留 source-id 与格式），回复中显示更新摘要；两者都留空时禁止更新。
 
 ## 使用方式
 1. 使用允许调试的测试构建/签名包启动客户端，记录 PID。

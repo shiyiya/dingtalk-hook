@@ -13,6 +13,9 @@
   // 忽略指定发送者
   "ignoreSenderIds": [],
   "ignoreSenderNames": [],
+  // 允许通过“更新知识库”指令更新本地 knowledge.md 的白名单（ID 或昵称命中任一即可；都留空时禁止任何人更新）
+  "knowledgeUpdateAllowIds": [],
+  "knowledgeUpdateAllowNames": [],
   // 本地知识库文件（相对于本项目目录）与知识库 ID
   "knowledgeFile": "./knowledge.md",
   "notebookId": "01a239af-1acd-737d-adc2-14aabe6438f4",

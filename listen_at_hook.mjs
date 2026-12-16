@@ -269,18 +269,54 @@ async function main() {
       atOpenIds: mentionEntries(msg.atOpenIds),
     }));
 
+    const updateCommand = bot.parseKnowledgeUpdateCommand(question);
+
     if (values['filter-only']) {
       if (values.once) stopRequested = true;
       return;
     }
 
-    const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
-    const draft = await bot.answerQuestion(question, documents, effectiveConfig, controller.signal);
-    const reply = bot.replyText(draft, documents);
-    console.log(JSON.stringify({
-      type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
-      question, ...draft, text: reply,
-    }));
+    let reply;
+    let draftLog;
+    if (updateCommand) {
+      let result;
+      if (!bot.canUpdateKnowledge(message, effectiveConfig)) {
+        reply = '无更新知识库权限，请联系管理员将你的钉钉发送者 ID 或昵称加入白名单。';
+        result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowIds/knowledgeUpdateAllowNames 白名单' };
+      } else if (!updateCommand.material) {
+        reply = '请在“更新知识库”后提供需要更新的内容。';
+        result = { updated: false, reason: '缺少更新内容' };
+      } else {
+        try {
+          result = await bot.updateKnowledge(updateCommand.material, effectiveConfig, controller.signal);
+        } catch (error) {
+          if (controller.signal.aborted) throw error;
+          console.error(`知识库更新失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 500)}`);
+          result = { updated: false, reason: '处理失败，请稍后重试或查看监听日志' };
+        }
+        reply = result.updated
+          ? `知识库已更新《${result.title}》：${result.summary}`
+          : `未更新知识库：${result.reason}`;
+      }
+      bot.validateReply(reply);
+      console.log(JSON.stringify({
+        type: 'knowledge_update', cid, messageId: message.messageId, sender: message.sender, ...result,
+      }));
+      draftLog = {
+        type: 'draft', kind: 'knowledge_update', cid, title, messageId: message.messageId,
+        sender: message.sender, question, supported: !!result.updated,
+        sourceIds: result.sourceId ? [result.sourceId] : [], answer: reply, text: reply, update: result,
+      };
+    } else {
+      const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
+      const draft = await bot.answerQuestion(question, documents, effectiveConfig, controller.signal);
+      reply = bot.replyText(draft, documents);
+      draftLog = {
+        type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
+        question, ...draft, text: reply,
+      };
+    }
+    console.log(JSON.stringify(draftLog));
 
     if (values.send) {
       const target = replyTargets.get(cid);
