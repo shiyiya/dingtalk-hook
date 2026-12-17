@@ -6,7 +6,6 @@ import { resolve, dirname, join } from 'node:path';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 
 const projectDir = dirname(fileURLToPath(import.meta.url));
-const noEvidenceAnswer = '知识库中未找到足够依据。请补充使用的版本、所在红区、完整报错和已尝试的步骤（请勿提供 API Key 等密钥）。';
 const SECRET_REPLACEMENTS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu, '[疑似私钥已隐藏]'],
   [/\bsk-[A-Za-z0-9_-]{12,}/gu, '[疑似密钥已隐藏]'],
@@ -77,15 +76,15 @@ export function validateConfig(config) {
     const seen = new Set();
     config.replyTargets.forEach((target, index) => {
       if (!target || typeof target !== 'object' || Array.isArray(target)) throw new Error(`replyTargets[${index}] 格式异常`);
-      if (typeof target.cid !== 'string' || !target.cid.trim()) throw new Error(`replyTargets[${index}] 缺少 cid（可填群 cid 或群名称）`);
-      const cid = target.cid.trim();
-      if (seen.has(cid)) throw new Error(`replyTargets 中群目标重复：${cid}`);
-      seen.add(cid);
+      if (typeof target.conversation !== 'string' || !target.conversation.trim()) throw new Error(`replyTargets[${index}] 缺少 conversation（可填会话 cid 或会话名称）`);
+      const conversation = target.conversation.trim();
+      if (seen.has(conversation)) throw new Error(`replyTargets 中会话目标重复：${conversation}`);
+      seen.add(conversation);
       if (target.selfReply !== undefined && typeof target.selfReply !== 'boolean') {
-        throw new Error(`replyTargets[${index}]（cid=${cid}）selfReply 必须是布尔值`);
+        throw new Error(`replyTargets[${index}]（conversation=${conversation}）selfReply 必须是布尔值`);
       }
       if (target.selfReply === true) return;
-      validateWebhookCredentials(target, `replyTargets[${index}]（cid=${cid}）`);
+      validateWebhookCredentials(target, `replyTargets[${index}]（conversation=${conversation}）`);
     });
   } else {
     throw new Error('缺少 replyTargets');

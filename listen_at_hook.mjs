@@ -165,18 +165,21 @@ function isQuoteAutoMentionOnly(msg, text, atTargets) {
 }
 
 function looksLikeGeneratedReply(text) {
-  return typeof text === 'string' && /\n\n依据：[^\n]+$/u.test(text.trim());
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (/\n\n依据：[^\n]+$/u.test(trimmed)) return true;
+  return /^(?:@[^\n]*?)?(?:\s+)?知识库暂无直接依据[，,]\s*(?:以下(?:为|是)通用分析参考)?[：:]/u.test(trimmed);
 }
 
 const TECHNICAL_COMMAND = /`[^`]+`|(?<![\w:/])\/[a-z][\w-]*(?=\s|$)|\b[a-z][\w.-]*[^\n]{0,256}[ \t]+--[a-z][\w-]*|\b(?:sudo|bash|sh|python3?|pip3?|npm|npx|pnpm|yarn|git|docker|kubectl|curl|wget|uv|opencode|qoder|ollama|systemctl|chmod|export|source)\s+\S+|\b(?:ctrl|alt|cmd|shift)\s*[+\uff0b ]?\s*(?:[a-z0-9]|[\u2190-\u2193\u2b05-\u2b07])/iu;
 
 function matchReplyTarget(cid, title, targets) {
   if (!targets.length) return { status: 'match', target: null };
-  const byCid = targets.find(target => target.cid === cid);
+  const byCid = targets.find(target => target.conversation === cid);
   if (byCid) return { status: 'match', target: byCid };
   const name = typeof title === 'string' ? title.trim() : '';
   if (!name) return { status: 'pending-title' };
-  const byName = targets.find(target => target.cid === name);
+  const byName = targets.find(target => target.conversation === name);
   if (byName) return { status: 'match', target: byName };
   return { status: 'skip' };
 }
@@ -348,8 +351,8 @@ async function main() {
   if (values.help) {
     console.log('用法：node listen_at_hook.mjs [--cid 群cid] [--send] [--filter-only] [--once]');
     console.log('  默认监听 ./log/dt_monitor.events.jsonl（由 run_monitor.py 写入），只生成草稿；--send 才通过已配置的群机器人回复。');
-    console.log('  监听群由 config.jsonc 的 replyTargets 决定（cid 可填群 cid 或群名称）；--cid 可临时覆盖监听范围。');
-    console.log('  --all-groups 监听所有群（用于探测群 cid，通常配合 --filter-only）；--cid 可临时覆盖监听范围。');
+    console.log('  监听范围由 config.jsonc 的 replyTargets 决定（conversation 可填会话 cid 或名称）；--cid 可临时覆盖监听范围。');
+    console.log('  --all-groups 监听所有会话（用于探测会话 cid，通常配合 --filter-only）；--cid 可临时覆盖监听范围。');
     console.log('  --filter-only 只输出筛选结果，不调用 qodercli、不发送；--once 处理一条消息后退出。');
     console.log('  --from-start 从事件文件开头读取（默认只处理启动后的新事件）。');
     console.log('  --config 指定统一配置文件（默认同目录 config.jsonc）。');
@@ -395,9 +398,9 @@ async function main() {
   const autoArchiveEnabled = baseConfig.autoArchive?.enabled === true;
   const replyTargets = new Map();
   for (const target of baseConfig.replyTargets) {
-    const cid = target.cid.trim();
-    replyTargets.set(cid, {
-      cid,
+    const conversation = target.conversation.trim();
+    replyTargets.set(conversation, {
+      conversation,
       selfReply: target.selfReply === true,
       webhookToken: target.webhookToken,
       webhookSecret: target.webhookSecret,
@@ -409,7 +412,7 @@ async function main() {
   const listenTargets = listenAllGroups
     ? []
     : values.cid?.length
-      ? asStringArray(values.cid, '--cid').map(cid => ({ cid, selfReply: false }))
+      ? asStringArray(values.cid, '--cid').map(cid => ({ conversation: cid, selfReply: false }))
       : [...replyTargets.values()];
   const statePath = resolve(workspace, '.message-state.json');
   const archiveStatePath = resolve(workspace, '.archive-state.json');
@@ -720,7 +723,7 @@ async function main() {
 
       if (values.send) {
         const target = replyTargets.get(cid)
-          || (matched.target && replyTargets.get(matched.target.cid))
+          || (matched.target && replyTargets.get(matched.target.conversation))
           || (title && replyTargets.get(title.trim()))
           || null;
         if (target) {
@@ -743,7 +746,7 @@ async function main() {
         } else {
           logTarget({
             type: 'send_skipped', messageId: message.messageId,
-            reason: `消息所在群 cid=${cid} 不在 replyTargets 中`,
+            reason: `消息所在会话 cid=${cid} 不在 replyTargets 中`,
           });
         }
       }
@@ -809,7 +812,7 @@ async function main() {
     }
     console.error(`监听事件文件：${eventsPath}`);
     console.error(`模式：${values['filter-only'] ? '仅筛选' : values.send ? '草稿并自动回复' : '仅草稿，不发送'}`);
-    console.error(`目标群：${listenAllGroups ? '(所有群)' : listenTargets.length ? listenTargets.map(target => target.cid).join(', ') : '(未配置)'}；回复配置：${replyTargets.size ? [...replyTargets.keys()].join(', ') : '(未配置)'}`);
+    console.error(`目标会话：${listenAllGroups ? '(所有会话)' : listenTargets.length ? listenTargets.map(target => target.conversation).join(', ') : '(未配置)'}；回复配置：${replyTargets.size ? [...replyTargets.keys()].join(', ') : '(未配置)'}`);
 
     while (!stopRequested && !controller.signal.aborted) {
       let info;

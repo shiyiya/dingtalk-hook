@@ -196,7 +196,7 @@ def target_specs_from_config(path):
     for target in targets:
         if not isinstance(target, dict):
             continue
-        cid = target.get("cid")
+        cid = target.get("conversation")
         if not isinstance(cid, str) or not cid.strip():
             continue
         cid = cid.strip()
@@ -347,7 +347,7 @@ def main():
     parser.add_argument("--events", default=str(log_dir / "dt_monitor.events.jsonl"), help="结构化事件 JSONL 输出路径")
     parser.add_argument("--names", default=str(log_dir / "dt_monitor.names.jsonl"), help="发送者昵称解析结果 JSONL 输出路径")
     parser.add_argument("--images", default=str(log_dir / "dt_monitor.images.jsonl"), help="主动下载图片结果 JSONL 输出路径")
-    parser.add_argument("--target-log", default=str(log_dir / "dingtalk_reply_targets.log"), help="仅监听目标群日志输出路径")
+    parser.add_argument("--target-log", default=str(log_dir / "dingtalk_reply_targets.log"), help="仅监听目标会话日志输出路径")
     parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 replyTargets 的配置文件")
     parser.add_argument("--keep-copy", action="store_true", help="退出后保留临时副本")
     parser.add_argument("-y", "--yes", action="store_true", help="检测到上一次运行时直接结束，不再询问")
@@ -430,7 +430,7 @@ def main():
             )
             print(f"[*] 已启动监控副本 pid={proc.pid}", flush=True)
             if target_specs:
-                targets_desc = "所有群" if target_specs.get("all") else ", ".join(
+                targets_desc = "所有会话" if target_specs.get("all") else ", ".join(
                     sorted(target_specs["cids"]) + sorted(target_specs["names"])
                 )
                 print(f"[*] 目标日志: {target_log_path}（仅记录监听目标：{targets_desc}）", flush=True)

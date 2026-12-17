@@ -3,14 +3,14 @@
   "atTargets": [""],
   // 本机登录账号自己的发送者 ID：本地发出的 isSelf 消息没有 senderId，用它补全发送者身份
   "selfAccountSenderIds": [],
-  // 监听与回复的群配置（唯一来源）；每项 cid 可填群 cid 或群名称
+  // 监听与回复的会话配置（唯一来源）；每项 conversation 可填会话 cid 或会话名称（群名/联系人名）
   // true 时监听所有群（用于探测群 cid，通常配合 --filter-only；仍受 atTargets 约束）
   "listenAllGroups": false,
   // 某群配置 "selfReply": true 时改用本机登录账号回复，可不填 webhookToken/webhookSecret
   "replyTargets": [
     {
-      // 群 cid 或群名称（用群名时依赖事件里的群标题解析）
-      "cid": "",
+      // 会话 cid 或会话名称（用名称时依赖事件里的会话标题解析）
+      "conversation": "",
       // true 时用本机登录账号回复，false 时用群机器人 webhook 回复
       "selfReply": false,
       // 钉钉群机器人 webhook 凭证（含密钥）；selfReply 为 true 时可留空
