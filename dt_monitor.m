@@ -19,6 +19,8 @@ static void log_line(NSString *fmt, ...);
 static NSString *clip(NSString *s, NSUInteger max);
 static id prop_obj(id obj, const char *name);
 static NSString *prop_string(id obj, const char *name);
+static NSString *lookup_conversation_title(NSString *cid);
+static void cache_conversation_title(NSString *cid, NSString *title);
 
 static FILE *g_images = NULL;
 static NSMutableSet<NSString *> *g_image_seen = nil;
@@ -887,6 +889,15 @@ static void emit_messages_event(NSString *kind, id cid, id messages, id conversa
             if (cd) {
                 e[@"conversation"] = cd;
                 if (!e[@"cid"] && cd[@"conversationId"]) e[@"cid"] = cd[@"conversationId"];
+                NSString *convTitle = cd[@"title"] ?: cd[@"displayTitle"];
+                if (cd[@"conversationId"] && convTitle) {
+                    cache_conversation_title(cd[@"conversationId"], convTitle);
+                    e[@"conversationTitle"] = convTitle;
+                }
+            }
+            if (!e[@"conversationTitle"] && e[@"cid"]) {
+                NSString *title = lookup_conversation_title(e[@"cid"]);
+                if (title) e[@"conversationTitle"] = title;
             }
             NSMutableArray *items = [NSMutableArray array];
             if ([messages isKindOfClass:[NSArray class]]) {
@@ -915,6 +926,10 @@ static void emit_last_message_event(NSString *kind, id cid, id lastMessage, long
             e[@"ts"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0));
             e[@"kind"] = kind ?: @"";
             if (cid) e[@"cid"] = json_safe_value(cid, 0);
+            if ([e[@"cid"] isKindOfClass:[NSString class]]) {
+                NSString *title = lookup_conversation_title(e[@"cid"]);
+                if (title) e[@"conversationTitle"] = title;
+            }
             NSDictionary *md = event_message_dict(lastMessage);
             e[@"lastMessage"] = md ?: [NSNull null];
             e[@"newIndex"] = @(newIndex);
@@ -935,6 +950,11 @@ static void emit_conversation_event(NSString *kind, id conv, long long index, lo
             NSDictionary *cd = event_conversation_dict(conv);
             e[@"conversation"] = cd ?: [NSNull null];
             if (cd[@"conversationId"]) e[@"cid"] = cd[@"conversationId"];
+            NSString *convTitle = cd[@"title"] ?: cd[@"displayTitle"];
+            if (cd[@"conversationId"] && convTitle) {
+                cache_conversation_title(cd[@"conversationId"], convTitle);
+                e[@"conversationTitle"] = convTitle;
+            }
             e[@"index"] = @(index);
             e[@"type"] = @(type);
             write_event_json(e);
@@ -1260,6 +1280,42 @@ static void *self_send_thread(void *arg) {
         usleep(100 * 1000);
     }
     return NULL;
+}
+
+static NSMutableDictionary<NSString *, NSString *> *g_conv_titles = nil;
+
+static void cache_conversation_title(NSString *cid, NSString *title) {
+    if (![cid isKindOfClass:[NSString class]] || !cid.length ||
+        ![title isKindOfClass:[NSString class]] || !title.length) return;
+    pthread_mutex_lock(&g_lock);
+    if (!g_conv_titles) g_conv_titles = [NSMutableDictionary dictionary];
+    g_conv_titles[cid] = title;
+    pthread_mutex_unlock(&g_lock);
+}
+
+static NSString *lookup_conversation_title(NSString *cid) {
+    if (![cid isKindOfClass:[NSString class]] || !cid.length) return nil;
+    pthread_mutex_lock(&g_lock);
+    NSString *cached = g_conv_titles[cid];
+    pthread_mutex_unlock(&g_lock);
+    if (cached.length) return cached;
+    Class cls = NSClassFromString(@"DTMojoConversationService");
+    SEL sharedSel = NSSelectorFromString(@"sharedService");
+    SEL sel = NSSelectorFromString(@"conversationByCid:");
+    if (!cls || !class_getClassMethod(cls, sharedSel) || !class_getInstanceMethod(cls, sel)) return nil;
+    NSString *title = nil;
+    @try {
+        id svc = ((id (*)(id, SEL))objc_msgSend)((id)cls, sharedSel);
+        id conv = svc ? ((id (*)(id, SEL, id))objc_msgSend)(svc, sel, cid) : nil;
+        if (conv) {
+            title = prop_string(conv, "title");
+            if (!title.length) title = prop_string(conv, "displayTitle");
+        }
+    } @catch (NSException *ex) {
+        title = nil;
+    }
+    if (title.length) cache_conversation_title(cid, title);
+    return title.length ? title : nil;
 }
 
 __attribute__((constructor))

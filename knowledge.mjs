@@ -44,13 +44,13 @@ export function validateConfig(config) {
   if (typeof config.knowledgeFile !== 'string' || !config.knowledgeFile) throw new Error('缺少 knowledgeFile');
   if (typeof config.notebookId !== 'string' || !config.notebookId) throw new Error('缺少 notebookId');
   if (config.replyTargets !== undefined) {
-    if (!Array.isArray(config.replyTargets) || !config.replyTargets.length) throw new Error('replyTargets 必须是非空数组');
+    if (!Array.isArray(config.replyTargets)) throw new Error('replyTargets 必须是数组');
     const seen = new Set();
     config.replyTargets.forEach((target, index) => {
       if (!target || typeof target !== 'object' || Array.isArray(target)) throw new Error(`replyTargets[${index}] 格式异常`);
-      if (typeof target.cid !== 'string' || !target.cid.trim()) throw new Error(`replyTargets[${index}] 缺少 cid`);
+      if (typeof target.cid !== 'string' || !target.cid.trim()) throw new Error(`replyTargets[${index}] 缺少 cid（可填群 cid 或群名称）`);
       const cid = target.cid.trim();
-      if (seen.has(cid)) throw new Error(`replyTargets 中 cid 重复：${cid}`);
+      if (seen.has(cid)) throw new Error(`replyTargets 中群目标重复：${cid}`);
       seen.add(cid);
       if (target.selfReply !== undefined && typeof target.selfReply !== 'boolean') {
         throw new Error(`replyTargets[${index}]（cid=${cid}）selfReply 必须是布尔值`);
@@ -58,10 +58,8 @@ export function validateConfig(config) {
       if (target.selfReply === true) return;
       validateWebhookCredentials(target, `replyTargets[${index}]（cid=${cid}）`);
     });
-  } else if (typeof config.replyCid === 'string' && config.replyCid.trim()) {
-    validateWebhookCredentials(config, '单群配置');
   } else {
-    throw new Error('缺少 replyTargets（或兼容的 replyCid + webhookToken/webhookSecret）');
+    throw new Error('缺少 replyTargets');
   }
   for (const flag of ['answerTimeoutMs', 'maxMessageAgeMs']) {
     if (!Number.isSafeInteger(config[flag]) || config[flag] <= 0) throw new Error(`${flag} 必须是正整数`);
@@ -72,6 +70,9 @@ export function validateConfig(config) {
     throw new Error(`${key} 必须是非空字符串数组`);
   }
   if (typeof config.model !== 'string') throw new Error('model 必须是字符串');
+  if (config.listenAllGroups !== undefined && typeof config.listenAllGroups !== 'boolean') {
+    throw new Error('listenAllGroups 必须是布尔值');
+  }
   return config;
 }
 

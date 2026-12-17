@@ -117,8 +117,15 @@ function looksLikeGeneratedReply(text) {
     text.includes('\n\n--------------------\n\n');
 }
 
-function matchGroup(cid, listenCids) {
-  return !listenCids.length || listenCids.includes(cid) ? 'match' : 'skip';
+function matchReplyTarget(cid, title, targets) {
+  if (!targets.length) return { status: 'match', target: null };
+  const byCid = targets.find(target => target.cid === cid);
+  if (byCid) return { status: 'match', target: byCid };
+  const name = typeof title === 'string' ? title.trim() : '';
+  if (!name) return { status: 'pending-title' };
+  const byName = targets.find(target => target.cid === name);
+  if (byName) return { status: 'match', target: byName };
+  return { status: 'skip' };
 }
 
 function eventMessageKey(cid, msg, text) {
@@ -245,6 +252,7 @@ async function main() {
     names: { type: 'string', default: '/tmp/dt_monitor.names.jsonl' },
     images: { type: 'string', default: process.env.DT_MONITOR_IMAGES || '/tmp/dt_monitor.images.jsonl' },
     cid: { type: 'string', multiple: true },
+    'all-groups': { type: 'boolean', default: false },
     send: { type: 'boolean', default: false },
     once: { type: 'boolean', default: false },
     'filter-only': { type: 'boolean', default: false },
@@ -256,8 +264,8 @@ async function main() {
   if (values.help) {
     console.log('用法：node listen_at_hook.mjs [--cid 群cid] [--send] [--filter-only] [--once]');
     console.log('  默认监听 /tmp/dt_monitor.events.jsonl（由 run_monitor.py 写入），只生成草稿；--send 才通过已配置的群机器人回复。');
-    console.log('  未配置 --cid 且未加 --send 时，可监听所有群里的 @ 消息用于发现目标群 cid。');
-    console.log('  回复多个群需在 config.jsonc 的 replyTargets 中为每个群配置 cid 和对应的 webhookToken/webhookSecret。');
+    console.log('  监听群由 config.jsonc 的 replyTargets 决定（cid 可填群 cid 或群名称）；--cid 可临时覆盖监听范围。');
+    console.log('  --all-groups 监听所有群（用于探测群 cid，通常配合 --filter-only）；--cid 可临时覆盖监听范围。');
     console.log('  --filter-only 只输出筛选结果，不调用 qodercli、不发送；--once 处理一条消息后退出。');
     console.log('  --from-start 从事件文件开头读取（默认只处理启动后的新事件）。');
     console.log('  --config 指定统一配置文件（默认同目录 config.jsonc）。');
@@ -281,31 +289,31 @@ async function main() {
   }
   const listenerConfig = rawConfig;
 
-  const listenCids = values.cid?.length ? asStringArray(values.cid, '--cid') : asStringArray(listenerConfig.listenCids, 'listenCids');
   const onlyLogMatched = listenerConfig.onlyLogMatched === true;
+  const listenAllGroups = values['all-groups'] || listenerConfig.listenAllGroups === true;
   const atTargets = asStringArray(listenerConfig.atTargets, 'atTargets');
   const selfAccountSenderIds = asStringArray(listenerConfig.selfAccountSenderIds, 'selfAccountSenderIds');
   const allowTextAtFallback = listenerConfig.allowTextAtFallback === true;
 
   const baseConfig = { ...bot.validateConfig(rawConfig) };
   const replyTargets = new Map();
-  if (Array.isArray(baseConfig.replyTargets)) {
-    for (const target of baseConfig.replyTargets) {
-      const cid = target.cid.trim();
-      replyTargets.set(cid, {
-        cid,
-        selfReply: target.selfReply === true,
-        webhookToken: target.webhookToken,
-        webhookSecret: target.webhookSecret,
-      });
-    }
-  } else if (typeof baseConfig.replyCid === 'string' && baseConfig.replyCid.trim()) {
-    const cid = baseConfig.replyCid.trim();
-    replyTargets.set(cid, { cid, webhookToken: baseConfig.webhookToken, webhookSecret: baseConfig.webhookSecret });
+  for (const target of baseConfig.replyTargets) {
+    const cid = target.cid.trim();
+    replyTargets.set(cid, {
+      cid,
+      selfReply: target.selfReply === true,
+      webhookToken: target.webhookToken,
+      webhookSecret: target.webhookSecret,
+    });
   }
   if (values.send && replyTargets.size === 0) {
-    throw new Error('使用 --send 必须在 config.jsonc 配置 replyTargets（或兼容的 replyCid）');
+    throw new Error('使用 --send 必须在 config.jsonc 配置 replyTargets');
   }
+  const listenTargets = listenAllGroups
+    ? []
+    : values.cid?.length
+      ? asStringArray(values.cid, '--cid').map(cid => ({ cid, selfReply: false }))
+      : [...replyTargets.values()];
   const statePath = resolve(workspace, '.message-state.json');
 
   const controller = new AbortController();
@@ -330,7 +338,9 @@ async function main() {
     if (!msg || typeof msg !== 'object') return;
     const cid = String(msg.conversationId || event.cid || '');
     if (!cid) return;
-    const eventTitle = event.conversation && (event.conversation.title || event.conversation.displayTitle);
+    const eventTitle = event.conversation
+      ? (event.conversation.title || event.conversation.displayTitle)
+      : event.conversationTitle;
     if (eventTitle) titleByCid.set(cid, String(eventTitle));
     const title = titleByCid.get(cid) || (typeof eventTitle === 'string' ? eventTitle : '');
     const imageInfos = imageSupport.extractImageInfos(msg);
@@ -344,8 +354,9 @@ async function main() {
     const key = eventMessageKey(cid, msg, text);
     if (ignored.has(key) || seenAccepted.has(key)) return;
 
-    const groupMatch = matchGroup(cid, listenCids);
-    if (groupMatch !== 'match') {
+    const matched = matchReplyTarget(cid, title, listenTargets);
+    if (matched.status === 'pending-title') return;
+    if (matched.status !== 'match') {
       ignored.add(key);
       return;
     }
@@ -393,7 +404,7 @@ async function main() {
     const effectiveConfig = {
       ...baseConfig,
       conversationIds: [cid],
-      replyConversationId: replyTargets.has(cid) ? cid : '',
+      replyConversationId: matched.target ? cid : '',
     };
 
     const question = bot.questionFrom(message, effectiveConfig, Date.now(), reason => {
@@ -517,7 +528,10 @@ async function main() {
       }
 
       if (values.send) {
-        const target = replyTargets.get(cid);
+        const target = replyTargets.get(cid)
+          || (matched.target && replyTargets.get(matched.target.cid))
+          || (title && replyTargets.get(title.trim()))
+          || null;
         if (target) {
           if (!state) state = await readState(statePath);
           const sendConfig = {
@@ -562,6 +576,9 @@ async function main() {
       const t = event.conversation.title || event.conversation.displayTitle;
       if (c && t) titleByCid.set(String(c), String(t));
     }
+    if (event.conversationTitle && event.cid) {
+      titleByCid.set(String(event.cid), String(event.conversationTitle));
+    }
     if (event.kind === 'conv.lastMessageUpdated') {
       const last = event.lastMessage;
       if (!last || typeof last !== 'object' || last.isSelf !== true) return;
@@ -601,7 +618,7 @@ async function main() {
     }
     console.error(`监听事件文件：${eventsPath}`);
     console.error(`模式：${values['filter-only'] ? '仅筛选' : values.send ? '草稿并自动回复' : '仅草稿，不发送'}`);
-    console.error(`目标群 cid：${listenCids.length ? listenCids.join(', ') : '(未限制/仅草稿)'}；回复群：${replyTargets.size ? [...replyTargets.keys()].join(', ') : '(未配置)'}；日志模式：${onlyLogMatched ? '仅命中监听' : '全部'}`);
+    console.error(`目标群：${listenAllGroups ? '(所有群)' : listenTargets.length ? listenTargets.map(target => target.cid).join(', ') : '(未配置)'}；回复配置：${replyTargets.size ? [...replyTargets.keys()].join(', ') : '(未配置)'}；日志模式：${onlyLogMatched ? '仅命中监听' : '全部'}`);
 
     while (!stopRequested && !controller.signal.aborted) {
       let info;

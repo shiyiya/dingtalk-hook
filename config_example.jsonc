@@ -1,16 +1,17 @@
 {
-  // 要监听的群 cid；cid 唯一标识群，修改配置后需重启监听
-  "listenCids": [""],
   // 被 @ 的账号（openId 或昵称混填，命中任一即触发回复）；留空时匹配目标群内任意带 @ 元数据的消息
   "atTargets": [""],
   // 本机登录账号自己的发送者 ID：本地发出的 isSelf 消息没有 senderId，用它补全发送者身份
   "selfAccountSenderIds": [],
   // 允许通过“更新知识库”指令更新本地 knowledge.md 的白名单（发送者 ID 或昵称混填，命中任一即可；留空时禁止任何人更新）
   "knowledgeUpdateAllowList": [],
-  // 允许自动回复的群；每个群需要各自的机器人 webhook（token 绑定单个群）；可添加多个群
+  // 监听与回复的群配置（唯一来源）；每项 cid 可填群 cid 或群名称
+  // true 时监听所有群（用于探测群 cid，通常配合 --filter-only；仍受 atTargets 约束）
+  "listenAllGroups": false,
   // 某群配置 "selfReply": true 时改用本机登录账号回复，可不填 webhookToken/webhookSecret
   "replyTargets": [
     {
+      // 群 cid 或群名称（用群名时依赖事件里的群标题解析）
       "cid": "",
       // true 时用本机登录账号回复，false 时用群机器人 webhook 回复
       "selfReply": false,
@@ -21,7 +22,7 @@
   ],
   // 没有 atOpenIds 元数据时是否退化用正文开头的 @ 判断（默认 false，避免误判和自回复循环）
   "allowTextAtFallback": false,
-  // true 时终端日志只显示命中 listenCids 的事件；false 显示全部事件
+  // true 时终端日志只显示命中 replyTargets 的事件（全部为 cid 时启用过滤）；false 显示全部事件
   "onlyLogMatched": true,
   // 本地知识库文件（相对于本项目目录）与知识库 ID
   "knowledgeFile": "./knowledge.md",

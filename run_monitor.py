@@ -254,13 +254,24 @@ def only_log_cids_from_config(path):
     except Exception as exc:
         print(f"[!] 读取日志配置失败，未启用过滤: {exc}", flush=True)
         return None
-    if not isinstance(config, dict) or config.get("onlyLogMatched") is not True:
+    if not isinstance(config, dict) or config.get("listenAllGroups") is True:
         return None
-    cids = config.get("listenCids")
-    if not isinstance(cids, list):
+    if config.get("onlyLogMatched") is not True:
         return None
-    allowed = {item.strip() for item in cids if isinstance(item, str) and item.strip()}
-    return allowed or None
+    targets = config.get("replyTargets")
+    if not isinstance(targets, list):
+        return None
+    entries = []
+    for target in targets:
+        if not isinstance(target, dict):
+            return None
+        cid = target.get("cid")
+        if not isinstance(cid, str) or not cid.strip():
+            return None
+        entries.append(cid.strip())
+    if not entries or any(not re.fullmatch(r"[0-9:]+", item) for item in entries):
+        return None
+    return set(entries)
 
 
 def filter_event_chunk(chunk, only_cids):
@@ -325,7 +336,7 @@ def main():
     parser.add_argument("--events", default="/tmp/dt_monitor.events.jsonl", help="结构化事件 JSONL 输出路径")
     parser.add_argument("--names", default="/tmp/dt_monitor.names.jsonl", help="发送者昵称解析结果 JSONL 输出路径")
     parser.add_argument("--images", default="/tmp/dt_monitor.images.jsonl", help="主动下载图片结果 JSONL 输出路径")
-    parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 onlyLogMatched/listenCids 的配置文件")
+    parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 onlyLogMatched/replyTargets 的配置文件")
     parser.add_argument("--keep-copy", action="store_true", help="退出后保留临时副本")
     parser.add_argument("-y", "--yes", action="store_true", help="检测到上一次运行时直接结束，不再询问")
     args = parser.parse_args()
