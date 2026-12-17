@@ -20,6 +20,16 @@ function sleep(ms) {
   return new Promise(resolvePromise => setTimeout(resolvePromise, ms));
 }
 
+function rememberSet(set, value, max = 5000) {
+  if (set.size >= max && !set.has(value)) set.delete(set.values().next().value);
+  set.add(value);
+}
+
+function rememberMapEntry(map, key, value, max = 2000) {
+  if (map.size >= max && !map.has(key)) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
+
 function asStringArray(value, name) {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) {
@@ -104,12 +114,10 @@ function isAtMe(msg, text, atTargets, allowTextAtFallback) {
     if (entries.length > 0) {
       return entries.some(entry => atTargets.some(target => mentionNameMatches(entry, target)));
     }
-    if (atTargets.some(target => textMentionsName(text, target))) return true;
-  } else if (entries.length > 0) {
-    return true;
+    return allowTextAtFallback && atTargets.some(target => textMentionsName(text, target));
   }
-  if (allowTextAtFallback) return /(?:^|[\s\u3000])@[^\s@]/u.test(text);
-  return false;
+  if (entries.length > 0) return true;
+  return allowTextAtFallback && /(?:^|[\s\u3000])@[^\s@]/u.test(text);
 }
 
 function quotedSenderNames(msg) {
@@ -157,9 +165,7 @@ function isQuoteAutoMentionOnly(msg, text, atTargets) {
 }
 
 function looksLikeGeneratedReply(text) {
-  return typeof text === 'string' &&
-    text.includes('\n\n问题：') &&
-    text.includes('\n\n--------------------\n\n');
+  return typeof text === 'string' && /\n\n依据：[^\n]+$/u.test(text.trim());
 }
 
 const TECHNICAL_COMMAND = /`[^`]+`|(?<![\w:/])\/[a-z][\w-]*(?=\s|$)|\b[a-z][\w.-]*[^\n]{0,256}[ \t]+--[a-z][\w-]*|\b(?:sudo|bash|sh|python3?|pip3?|npm|npx|pnpm|yarn|git|docker|kubectl|curl|wget|uv|opencode|qoder|ollama|systemctl|chmod|export|source)\s+\S+|\b(?:ctrl|alt|cmd|shift)\s*[+\uff0b ]?\s*(?:[a-z0-9]|[\u2190-\u2193\u2b05-\u2b07])/iu;
@@ -175,15 +181,16 @@ function matchReplyTarget(cid, title, targets) {
   return { status: 'skip' };
 }
 
-function eventMessageKey(cid, msg, text) {
+function messageIdentity(cid, msg, text) {
   const rawId = msg?.messageId;
-  const id = rawId !== undefined && rawId !== null && String(rawId) !== '0' ? String(rawId) : '';
+  const id = rawId !== undefined && rawId !== null && String(rawId) !== '0' && String(rawId) !== '' ? String(rawId) : '';
   const localId = msg?.localId ? String(msg.localId) : '';
-  if (localId) return `${cid}\u0000local:${localId}`;
-  if (id) return `${cid}\u0000${id}`;
-  return `${cid}\u0000hash:${createHash('sha256').update(JSON.stringify([
+  const hash = createHash('sha256').update(JSON.stringify([
     msg?.senderId ?? null, msg?.createdAtMsec ?? null, text, msg?.messageType ?? null,
-  ])).digest('hex')}`;
+  ])).digest('hex');
+  const key = localId ? `${cid}\u0000local:${localId}` : id ? `${cid}\u0000${id}` : `${cid}\u0000hash:${hash}`;
+  const messageId = id || (localId ? `local:${localId}` : `hash:${hash}`);
+  return { key, messageId };
 }
 
 function processAlive(pid) {
@@ -244,13 +251,25 @@ async function readState(path) {
   }
 }
 
+const senderMapCache = { path: '', mtimeMs: -1, size: -1, map: new Map() };
+
 async function readSenderIdentityMap(namesPath) {
+  let info;
+  try {
+    info = await stat(namesPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return new Map();
+    throw error;
+  }
+  if (senderMapCache.path === namesPath && senderMapCache.mtimeMs === info.mtimeMs && senderMapCache.size === info.size) {
+    return senderMapCache.map;
+  }
   const map = new Map();
   let text;
   try {
     text = await readFile(namesPath, 'utf8');
   } catch (error) {
-    if (error.code === 'ENOENT') return map;
+    if (error.code === 'ENOENT') return new Map();
     throw error;
   }
   for (const line of text.split('\n')) {
@@ -267,25 +286,42 @@ async function readSenderIdentityMap(namesPath) {
       // 忽略尚未写完整的行
     }
   }
+  senderMapCache.path = namesPath;
+  senderMapCache.mtimeMs = info.mtimeMs;
+  senderMapCache.size = info.size;
+  senderMapCache.map = map;
   return map;
 }
 
 const senderIdentityCache = new Map();
+const SENDER_IDENTITY_INCOMPLETE_TTL_MS = 60000;
+
+function cacheSenderIdentity(senderId, identity) {
+  rememberMapEntry(senderIdentityCache, senderId, {
+    identity: { ...identity },
+    complete: !!(identity.name && identity.mentionId),
+    at: Date.now(),
+  });
+}
 
 async function lookupSenderIdentity(namesPath, senderId, timeoutMs = 1500) {
   if (!senderId || senderId === '0') return { name: '', mentionId: '' };
-  if (senderIdentityCache.has(senderId)) return senderIdentityCache.get(senderId);
+  const cached = senderIdentityCache.get(senderId);
+  if (cached && (cached.complete || Date.now() - cached.at < SENDER_IDENTITY_INCOMPLETE_TTL_MS)) {
+    return cached.identity;
+  }
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const map = await readSenderIdentityMap(namesPath);
     const identity = map.get(senderId);
-    if (identity && identity.name && identity.mentionId) {
-      senderIdentityCache.set(senderId, identity);
-      return identity;
+    if (identity && identity.name) {
+      const resolved = { name: identity.name, mentionId: identity.mentionId || '' };
+      cacheSenderIdentity(senderId, resolved);
+      return resolved;
     }
     if (Date.now() >= deadline) {
       const resolved = identity || { name: '', mentionId: '' };
-      if (resolved.name) senderIdentityCache.set(senderId, resolved);
+      if (resolved.name || resolved.mentionId) cacheSenderIdentity(senderId, resolved);
       return resolved;
     }
     await sleep(100);
@@ -377,6 +413,8 @@ async function main() {
       : [...replyTargets.values()];
   const statePath = resolve(workspace, '.message-state.json');
   const archiveStatePath = resolve(workspace, '.archive-state.json');
+  const namesPath = resolve(values.names);
+  const imagesPath = resolve(values.images);
   let archiveState = null;
 
   const controller = new AbortController();
@@ -405,7 +443,7 @@ async function main() {
   async function recordArchiveResult(key, result) {
     const stateObject = await getArchiveState();
     stateObject[createHash('sha256').update(key).digest('hex')] = {
-      status: result.archived ? 'archived' : 'skipped',
+      status: result.archived || result.duplicate ? 'archived' : 'skipped',
       at: new Date().toISOString(),
     };
     const entries = Object.entries(stateObject)
@@ -419,6 +457,45 @@ async function main() {
     await rename(temp, archiveStatePath);
   }
 
+  function emptyImageBundle() {
+    return {
+      imageResult: { paths: [], errors: [], cleanup: async () => {} },
+      imageText: '',
+      imageDescription: '',
+    };
+  }
+
+  async function prepareMessageImages({ imageInfos, messageId, occurredAt, effectiveConfig, readLabel, describeLabel }) {
+    const bundle = emptyImageBundle();
+    try {
+      bundle.imageResult = await imageSupport.resolveImages(imageInfos, controller.signal, {
+        anchorMs: occurredAt,
+        messageId,
+        imagesPath,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      bundle.imageResult.errors.push(String(error?.message ?? error).slice(0, 200));
+    }
+    for (const err of bundle.imageResult.errors) {
+      console.error(`${readLabel}：${bot.redactLog(err, effectiveConfig).slice(0, 300)}`);
+    }
+    if (bundle.imageResult.paths.length) {
+      try {
+        const recognized = await bot.describeImages(bundle.imageResult.paths, effectiveConfig, controller.signal);
+        bundle.imageText = [recognized.description, recognized.text].filter(Boolean).join('\n');
+        bundle.imageDescription = recognized.description;
+      } catch (error) {
+        if (controller.signal.aborted) {
+          await bundle.imageResult.cleanup();
+          throw error;
+        }
+        console.error(`${describeLabel}：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 300)}`);
+      }
+    }
+    return bundle;
+  }
+
   async function handleArchiveCandidate({
     cid, title, messageId, text, quotedText, key, senderId, senderName,
     occurredAt, imageInfos, hasImages, effectiveConfig,
@@ -430,11 +507,13 @@ async function main() {
         quotedLength: quotedText.length, replyLength: text.length,
         ...(hasImages ? { imageCount: imageInfos.length } : {}),
       });
-      return { handled: true };
+      return { handled: false };
     }
     const stateKey = createHash('sha256').update(key).digest('hex');
     const currentState = await getArchiveState();
-    if (Object.hasOwn(currentState, stateKey)) return { handled: true };
+    if (Object.hasOwn(currentState, stateKey)) {
+      return { handled: currentState[stateKey]?.status === 'archived' };
+    }
     logTarget({
       type: 'archive_candidate', cid, title, messageId, sender: senderLabel,
       quotedLength: quotedText.length, replyLength: text.length,
@@ -451,38 +530,19 @@ async function main() {
     };
     if (text.length > 6000) {
       await logResult({ archived: false, reason: '人工答复正文超过 6000 字符' });
-      return { handled: true };
+      return { handled: false };
     }
     if (bot.containsSensitive(`${quotedText}\n${text}`)) {
       await logResult({ archived: false, reason: '内容包含疑似密钥，已跳过归档' });
-      return { handled: true };
+      return { handled: false };
     }
-    let imageResult = { paths: [], errors: [], cleanup: async () => {} };
-    let imageText = '';
+    let imageBundle = emptyImageBundle();
     try {
       if (hasImages) {
-        try {
-          imageResult = await imageSupport.resolveImages(imageInfos, controller.signal, {
-            anchorMs: occurredAt,
-            messageId,
-            imagesPath: resolve(values.images),
-          });
-        } catch (error) {
-          if (controller.signal.aborted) throw error;
-          imageResult.errors.push(String(error?.message ?? error).slice(0, 200));
-        }
-        for (const err of imageResult.errors) {
-          console.error(`归档图片读取失败：${bot.redactLog(err, effectiveConfig).slice(0, 300)}`);
-        }
-        if (imageResult.paths.length) {
-          try {
-            const recognized = await bot.describeImages(imageResult.paths, effectiveConfig, controller.signal);
-            imageText = [recognized.description, recognized.text].filter(Boolean).join('\n');
-          } catch (error) {
-            if (controller.signal.aborted) throw error;
-            console.error(`归档图片识别失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 300)}`);
-          }
-        }
+        imageBundle = await prepareMessageImages({
+          imageInfos, messageId, occurredAt, effectiveConfig,
+          readLabel: '归档图片读取失败', describeLabel: '归档图片识别失败',
+        });
       }
       const result = await bot.archiveKnowledge({
         question: quotedText,
@@ -490,7 +550,10 @@ async function main() {
         groupTitle: title,
         occurredAt,
         sender: senderLabel,
-      }, effectiveConfig, controller.signal, { attachments: imageResult.paths, imageText });
+      }, effectiveConfig, controller.signal, {
+        attachments: imageBundle.imageResult.paths,
+        imageText: imageBundle.imageText,
+      });
       await logResult(result);
       return { handled: result.archived === true || result.duplicate === true };
     } catch (error) {
@@ -498,7 +561,7 @@ async function main() {
       console.error(`知识库自动归档失败：${JSON.stringify(bot.redactLog(String(error?.message ?? error), baseConfig)).slice(0, 500)}`);
       return { handled: false };
     } finally {
-      await imageResult.cleanup();
+      await imageBundle.imageResult.cleanup();
     }
   }
 
@@ -509,7 +572,7 @@ async function main() {
     const eventTitle = event.conversation
       ? (event.conversation.title || event.conversation.displayTitle)
       : event.conversationTitle;
-    if (eventTitle) titleByCid.set(cid, String(eventTitle));
+    if (eventTitle) rememberMapEntry(titleByCid, cid, String(eventTitle));
     const title = titleByCid.get(cid) || (typeof eventTitle === 'string' ? eventTitle : '');
     const imageInfos = imageSupport.extractImageInfos(msg);
     const hasImages = imageInfos.length > 0;
@@ -519,13 +582,13 @@ async function main() {
     const text = rawText || (hasImages ? '[图片]' : '');
     if (!text && !hasImages) return;
 
-    const key = eventMessageKey(cid, msg, text);
+    const { key, messageId } = messageIdentity(cid, msg, text);
     if (ignored.has(key) || seenAccepted.has(key)) return;
 
     const matched = matchReplyTarget(cid, title, listenTargets);
     if (matched.status === 'pending-title') return;
     if (matched.status !== 'match') {
-      ignored.add(key);
+      rememberSet(ignored, key);
       return;
     }
 
@@ -534,52 +597,50 @@ async function main() {
     const quoteAutoMention = autoArchiveEnabled && atMe && !!quotedText
       && isQuoteAutoMentionOnly(msg, text, atTargets);
     if (looksLikeGeneratedReply(rawText) || sentTexts.some(t => text.includes(t))) {
-      ignored.add(key);
+      rememberSet(ignored, key);
       return;
     }
     let senderId = msg.senderId !== undefined && msg.senderId !== null ? String(msg.senderId) : '';
     if (msg.isSelf === true && (!senderId || senderId === '0') && selfAccountSenderIds.length) {
       senderId = selfAccountSenderIds[0];
     }
-    const identity = await lookupSenderIdentity(resolve(values.names), senderId);
+    const identity = await lookupSenderIdentity(namesPath, senderId);
     let senderName = typeof msg.senderName === 'string' ? msg.senderName.trim() : '';
     if (!senderName) senderName = identity.name;
+
+    const createdAt = Number(msg.createdAtMsec);
+    const occurredAt = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number(event.ts) || Date.now());
+    const answerConfig = {
+      ...baseConfig,
+      conversationIds: [cid],
+      replyConversationId: matched.target ? cid : '',
+    };
 
     // 与 redzone-poller 主模式一致：人工引用回复、含具体技术命令/快捷键或 @ 机器人的消息都先判断归档。
     const archiveCandidate = autoArchiveEnabled
       && (!!quotedText || TECHNICAL_COMMAND.test(text) || atMe);
     if (archiveCandidate) {
-      const createdAt = Number(msg.createdAtMsec);
-      const occurredAt = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number(event.ts) || Date.now());
-      const messageId = key.split('\u0000')[1];
-      const effectiveConfig = {
-        ...baseConfig,
-        conversationIds: [cid],
-        replyConversationId: cid,
-      };
-      seenAccepted.add(key);
+      const archiveConfig = { ...answerConfig, replyConversationId: cid };
+      rememberSet(seenAccepted, key);
       const archiveOutcome = await handleArchiveCandidate({
         cid, title, messageId, text, quotedText, key, senderId, senderName,
-        occurredAt, imageInfos, hasImages, effectiveConfig,
+        occurredAt, imageInfos, hasImages, effectiveConfig: archiveConfig,
       });
       if (archiveOutcome?.handled) {
         if (values.once) stopRequested = true;
         return;
       }
       if (!atMe || quoteAutoMention) {
-        ignored.add(key);
+        rememberSet(ignored, key);
         if (values.once) stopRequested = true;
         return;
       }
     } else if (!atMe || quoteAutoMention) {
-      ignored.add(key);
+      rememberSet(ignored, key);
       return;
     }
 
-    seenAccepted.add(key);
-    const createdAt = Number(msg.createdAtMsec);
-    const occurredAt = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number(event.ts) || Date.now());
-    const messageId = key.split('\u0000')[1];
+    rememberSet(seenAccepted, key);
     let contentText = rawText;
     if (hasImages) {
       if (!contentText) contentText = '[图片]';
@@ -599,13 +660,8 @@ async function main() {
       hasImage: hasImages,
       raw: msg,
     };
-    const effectiveConfig = {
-      ...baseConfig,
-      conversationIds: [cid],
-      replyConversationId: matched.target ? cid : '',
-    };
 
-    const question = bot.questionFrom(message, effectiveConfig, Date.now(), reason => {
+    const question = bot.questionFrom(message, answerConfig, Date.now(), reason => {
       logTarget({
         type: 'message_skipped', cid, title, messageId: message.messageId,
         contentType: typeof message.content, reason,
@@ -626,48 +682,29 @@ async function main() {
       return;
     }
 
-    let imageResult = { paths: [], errors: [], cleanup: async () => {} };
-    let imageText = '';
-    let imageDescription = '';
-    if (hasImages) {
-      try {
-        imageResult = await imageSupport.resolveImages(imageInfos, controller.signal, {
-          anchorMs: occurredAt,
-          messageId: message.messageId,
-          imagesPath: resolve(values.images),
-        });
-      } catch (error) {
-        if (controller.signal.aborted) throw error;
-        imageResult.errors.push(String(error?.message ?? error).slice(0, 200));
-      }
-      for (const err of imageResult.errors) {
-        console.error(`图片读取失败：${bot.redactLog(err, effectiveConfig).slice(0, 300)}`);
-      }
-      if (imageResult.paths.length) {
-        try {
-          const recognized = await bot.describeImages(imageResult.paths, effectiveConfig, controller.signal);
-          imageText = [recognized.description, recognized.text].filter(Boolean).join('\n');
-          imageDescription = recognized.description;
-        } catch (error) {
-          if (controller.signal.aborted) throw error;
-          console.error(`图片识别失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 300)}`);
-        }
-        logTarget({
-          type: 'image_resolved', cid, messageId: message.messageId,
-          count: imageResult.paths.length, recognized: !!imageText,
-        });
-      }
-    }
-
+    let imageBundle = emptyImageBundle();
     try {
-      const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
+      if (hasImages) {
+        imageBundle = await prepareMessageImages({
+          imageInfos, messageId: message.messageId, occurredAt, effectiveConfig: answerConfig,
+          readLabel: '图片读取失败', describeLabel: '图片识别失败',
+        });
+        if (imageBundle.imageResult.paths.length) {
+          logTarget({
+            type: 'image_resolved', cid, messageId: message.messageId,
+            count: imageBundle.imageResult.paths.length, recognized: !!imageBundle.imageText,
+          });
+        }
+      }
+      const documents = await bot.loadKnowledge(answerConfig, controller.signal);
       const draft = await bot.answerQuestion(
-        question, documents, effectiveConfig, controller.signal, undefined, imageResult.paths, imageText,
+        question, documents, answerConfig, controller.signal, undefined,
+        imageBundle.imageResult.paths, imageBundle.imageText,
       );
       const reply = bot.replyText(draft, documents);
       const draftLog = {
         type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
-        ...(hasImages ? { imageCount: imageResult.paths.length, imageDescription } : {}),
+        ...(hasImages ? { imageCount: imageBundle.imageResult.paths.length, imageDescription: imageBundle.imageDescription } : {}),
         question, ...draft, text: reply,
       };
       logTarget(draftLog);
@@ -689,14 +726,14 @@ async function main() {
         if (target) {
           if (!state) state = await readState(statePath);
           const sendConfig = {
-            ...effectiveConfig,
+            ...answerConfig,
             replyConversationId: cid,
             selfReply: target.selfReply === true,
             webhookToken: target.webhookToken,
             webhookSecret: target.webhookSecret,
           };
           sentTexts.push(reply);
-          if (sentTexts.length > 30) sentTexts.shift();
+          if (sentTexts.length > 100) sentTexts.shift();
           const sent = await bot.submitReply(
             message, reply, sendConfig, state, statePath, controller.signal, fetch,
           );
@@ -712,7 +749,7 @@ async function main() {
       }
       if (values.once) stopRequested = true;
     } finally {
-      await imageResult.cleanup();
+      await imageBundle.imageResult.cleanup();
     }
   }
 
@@ -728,10 +765,10 @@ async function main() {
     if (event.conversation && typeof event.conversation === 'object') {
       const c = event.conversation.conversationId || event.cid;
       const t = event.conversation.title || event.conversation.displayTitle;
-      if (c && t) titleByCid.set(String(c), String(t));
+      if (c && t) rememberMapEntry(titleByCid, String(c), String(t));
     }
     if (event.conversationTitle && event.cid) {
-      titleByCid.set(String(event.cid), String(event.conversationTitle));
+      rememberMapEntry(titleByCid, String(event.cid), String(event.conversationTitle));
     }
     if (event.kind === 'conv.lastMessageUpdated') {
       const last = event.lastMessage;

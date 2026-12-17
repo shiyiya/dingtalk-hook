@@ -15,10 +15,12 @@ import sys
 import time
 from pathlib import Path
 
+import proc_utils
+
 HERE = Path(__file__).resolve().parent
 LOG_PATH = HERE / "log" / "dt_monitor.log"
 COPY_APP = Path("/tmp/PingDingMonitor.app")
-COPY_MARKER = "/tmp/PingDingMonitor.app/Contents/MacOS/DingTalk"
+COPY_MARKER = proc_utils.copy_marker_for(COPY_APP)
 LOCK_PATH = HERE / ".at_listener.lock"
 READY_MARK = "[ready] all 15 hooks installed"
 
@@ -28,120 +30,7 @@ def _raise_keyboard_interrupt(signum, frame):
 
 
 def find_existing_processes():
-    """避免和已经运行的监控副本/回复监听冲突（会覆盖 /tmp/PingDingMonitor.app）。
-
-    只匹配真正由 Python/Node/DingTalk 执行的进程，并排除自身及祖先进程，
-    避免把命令行里恰好包含脚本名的 shell 误杀。
-    """
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
-    rows = []
-    ppids = {}
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        pid_s, _, rest = line.partition(" ")
-        ppid_s, _, cmd = rest.strip().partition(" ")
-        if not pid_s.isdigit():
-            continue
-        pid = int(pid_s)
-        ppid = int(ppid_s) if ppid_s.isdigit() else 0
-        rows.append((pid, cmd.strip()))
-        ppids[pid] = ppid
-    excluded = set()
-    cur = os.getpid()
-    while cur:
-        excluded.add(cur)
-        cur = ppids.get(cur, 0)
-    found = []
-    for pid, cmd in rows:
-        if pid in excluded:
-            continue
-        parts = cmd.split()
-        if len(parts) < 2:
-            continue
-        exe = os.path.basename(parts[0])
-        script = os.path.basename(parts[1]) if not parts[1].startswith("-") else ""
-        is_shell = exe in {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}
-        if is_shell:
-            continue
-        is_python = exe.startswith("python") or exe == "Python"
-        is_monitor = is_python and script == "run_monitor.py"
-        is_launcher = is_python and script == "run_reply.py"
-        is_listener = exe == "node" and any(os.path.basename(p) == "listen_at_hook.mjs" for p in parts[1:])
-        is_copy = exe == "DingTalk" and COPY_MARKER in cmd
-        if is_monitor or is_listener or is_launcher or is_copy:
-            found.append((pid, cmd))
-    return found
-
-
-def _ancestor_map():
-    out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
-    ppids = {}
-    for line in out.splitlines():
-        pid_s, _, ppid_s = line.strip().partition(" ")
-        if pid_s.isdigit() and ppid_s.isdigit():
-            ppids[int(pid_s)] = int(ppid_s)
-    return ppids
-
-
-def stop_existing_processes(entries, timeout=8.0):
-    """先优雅停止上一次运行的顶层进程，由它清理子进程；超时后强杀残留。"""
-    pids = [pid for pid, _ in entries]
-    ppids = _ancestor_map()
-    targeted = set(pids)
-    roots = []
-    for pid in pids:
-        cur = ppids.get(pid, 0)
-        has_target_ancestor = False
-        seen = set()
-        while cur and cur not in seen:
-            seen.add(cur)
-            if cur in targeted:
-                has_target_ancestor = True
-                break
-            cur = ppids.get(cur, 0)
-        if not has_target_ancestor:
-            roots.append(pid)
-    for pid in roots:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    deadline = time.time() + timeout
-    alive = pids
-    while alive and time.time() < deadline:
-        alive = []
-        for pid in pids:
-            try:
-                os.kill(pid, 0)
-                alive.append(pid)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                alive.append(pid)
-        if alive:
-            time.sleep(0.1)
-    for pid in alive:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    if alive:
-        end = time.time() + 2.0
-        while time.time() < end:
-            remaining = []
-            for pid in alive:
-                try:
-                    os.kill(pid, 0)
-                    remaining.append(pid)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    pass
-            if not remaining:
-                break
-            time.sleep(0.1)
+    return proc_utils.find_hook_processes(COPY_MARKER, include_launcher=True, include_listener=True)
 
 
 def stop_process(proc, timeout=5.0, sig=signal.SIGTERM):
@@ -170,46 +59,10 @@ def stop_process(proc, timeout=5.0, sig=signal.SIGTERM):
         pass
 
 
-def copy_process_pids():
-    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
-    pids = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line or COPY_MARKER not in line:
-            continue
-        pid_s, _, _ = line.partition(" ")
-        if pid_s.isdigit() and int(pid_s) != os.getpid():
-            pids.append(int(pid_s))
-    return pids
-
-
 def cleanup_artifacts():
     """清理监控副本进程、临时副本目录和监听锁，避免异常退出后残留。"""
-    pids = copy_process_pids()
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    deadline = time.time() + 2.0
-    while pids and time.time() < deadline:
-        alive = []
-        for pid in pids:
-            try:
-                os.kill(pid, 0)
-                alive.append(pid)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                alive.append(pid)
-        pids = alive
-        if pids:
-            time.sleep(0.1)
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+    pids = proc_utils.copy_process_pids(COPY_MARKER)
+    proc_utils.stop_process_entries([(pid, "") for pid in pids], timeout=2.0, kill_wait=2.0)
     shutil.rmtree(COPY_APP, ignore_errors=True)
     try:
         LOCK_PATH.unlink()
@@ -264,7 +117,7 @@ def main():
                 print("[*] 未按 y，保留上一次运行，已取消启动。", flush=True)
                 return 0
         print("[*] 正在自动停止上一次运行 ...", flush=True)
-        stop_existing_processes(existing)
+        proc_utils.stop_process_entries(existing)
         cleanup_artifacts()
         print("[*] 上一次运行已停止，继续启动。", flush=True)
 

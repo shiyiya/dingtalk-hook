@@ -7,6 +7,7 @@
 - `dt_monitor.m` / `dt_monitor.dylib`：监听注入库，只读观察并写日志和结构化事件（`DT_MONITOR_EVENTS`，本项目默认 `log/dt_monitor.events.jsonl`），不修改参数。
 - `listen_at_hook.mjs` / `config.jsonc` / `knowledge.mjs` / `image_support.mjs`：读取结构化事件，筛选指定群内 @ 消息（支持图片消息），按需先自动归档到知识库，再用本项目内置的知识库检索与 `qodercli` 问答逻辑生成回复；加 `--send` 才通过 `config.jsonc` 配置的群机器人 webhook 或 `selfReply` 本机账号接口回复，不使用 `dws`；解析到发送者 `mentionId` 时会携带 @ 元数据。`config.jsonc` 统一保存监听群、回复群、知识库、自动归档与 webhook 配置；`knowledge.md`（local 知识库）、`.message-state.json`、`.archive-state.json` 与日志均在 `dingtalk-hook` 目录内，不依赖外部项目。
 - `run_reply.py`：一键启动器，自动启动监控副本（等 `[ready]` 后）再启动回复监听，默认自动回复；`--draft` 只生成草稿；`-y` 在检测到已有运行时直接结束旧进程。按 Ctrl-C 一起停止并清理。启动前会检查已有监控/监听进程，避免覆盖运行中的副本。
+- `proc_utils.py`：`run_monitor.py` 与 `run_reply.py` 共用的进程识别、停止和临时副本进程清理工具。
 - `hook_dingtalk.js`：Frida 只读 Hook 脚本（仅观察参数，不修改调用）。
 - `run_hooks.py`：Frida 启动器，自动拼接 ObjC bridge 并附加到指定 PID。
 - `dt_probe.m` / `dt_probe.dylib`：隔离副本动态核对用诊断库。
@@ -93,7 +94,7 @@ mkdir -p log && nohup python3 run_reply.py -y >> log/dingtalk_reply_run.log 2>&1
 - `log/dt_monitor.log`：dylib 原始日志；`log/dt_monitor.child.log`：副本客户端 stderr；`log/dt_monitor.events.jsonl`：监听器消费的结构化事件；`log/dt_monitor.names.jsonl`：发送者 `senderId -> name/mentionId` 缓存；`log/dt_monitor.images.jsonl`：主动下载图片结果（无结果时可能不存在）。
 
 ### 自动归档、知识库与回复校验
-- 自动归档：`autoArchive.enabled: true` 时，对 `replyTargets` 群内人工引用回复、含具体技术命令/快捷键或 @ 机器人的消息，先调用 AI 判断是否整理为 FAQ；需要归档时写入在线 QMind 源（`knowledgeMode: "online"`，源标题由 `autoArchive.sourceTitle` 指定，首次自动创建或按 `sourceId` 指定）或本地 `knowledge.md`，去重状态保存在 `.archive-state.json`；不归档且命中 @ 时继续正常问答。
+- 自动归档：`autoArchive.enabled: true` 时，对 `replyTargets` 群内人工引用回复、含具体技术命令/快捷键或 @ 机器人的消息，先调用 AI 判断是否整理为 FAQ；需要归档时写入在线 QMind 源（`knowledgeMode: "online"`，源标题由 `autoArchive.sourceTitle` 指定，首次自动创建或按 `sourceId` 指定）或本地 `knowledge.md`，去重状态保存在 `.archive-state.json`；不归档且命中 @ 时继续正常问答。在线归档更新后 QMind 可能短暂处于处理中，该源在重新变为可用前不会参与检索，稍后会自动生效。
 - 知识库模式：`knowledgeMode: "local"` 读取 `knowledgeFile`；`"online"` 通过 `qmindToken` / `qmindTokenFile` / 环境变量 `QMIND_TOKEN` 及 `notebookId` 实时读取在线知识库。手动“更新知识库”触发和 `knowledgeUpdateAllowList` 配置已移除，仅保留自动归档。
 - 回复校验：发送前仅校验正文格式/长度和疑似密钥，不再拦截破坏性清理命令；当发送者身份解析到 `mentionId` 时通过 `payload.at` 真正 @ 提问者，否则仅正文前缀 `@姓名`。
 

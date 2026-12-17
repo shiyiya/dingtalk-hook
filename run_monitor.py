@@ -21,6 +21,8 @@ import sys
 import time
 from pathlib import Path
 
+import proc_utils
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_APP = "/Applications/PingDing.app"
 COPY_APP = "/tmp/PingDingMonitor.app"
@@ -104,48 +106,12 @@ def patch_arm64_load_dylib(exe_path, dylib_name):
 
 
 def stop_previous_run(assume_yes=False):
-    """停止上一次独立运行的监控进程与副本，避免重复启动占用同一副本路径。
-
-    仅匹配真正的 Python/DingTalk 进程并排除自身与祖先进程，避免误杀 shell。
-    """
-    marker = str(Path(COPY_APP) / "Contents/MacOS/DingTalk")
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
-    rows = []
-    ppids = {}
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        pid_s, _, rest = line.partition(" ")
-        ppid_s, _, cmd = rest.strip().partition(" ")
-        if not pid_s.isdigit():
-            continue
-        pid = int(pid_s)
-        ppid = int(ppid_s) if ppid_s.isdigit() else 0
-        rows.append((pid, cmd.strip()))
-        ppids[pid] = ppid
-    excluded = set()
-    cur = os.getpid()
-    while cur:
-        excluded.add(cur)
-        cur = ppids.get(cur, 0)
-    pids = []
-    for pid, cmd in rows:
-        if pid in excluded:
-            continue
-        parts = cmd.split()
-        if len(parts) < 2:
-            continue
-        exe = os.path.basename(parts[0])
-        script = os.path.basename(parts[1]) if not parts[1].startswith("-") else ""
-        if exe in {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}:
-            continue
-        is_monitor = (exe.startswith("python") or exe == "Python") and script == "run_monitor.py"
-        is_copy = exe == "DingTalk" and marker in cmd
-        if is_monitor or is_copy:
-            pids.append(pid)
-            print(f"[*] 上一次运行: pid={pid}: {cmd}", flush=True)
-    if pids and not assume_yes:
+    """停止上一次独立运行的监控进程与副本，避免重复启动占用同一副本路径。"""
+    marker = proc_utils.copy_marker_for(COPY_APP)
+    entries = proc_utils.find_hook_processes(marker)
+    for pid, cmd in entries:
+        print(f"[*] 上一次运行: pid={pid}: {cmd}", flush=True)
+    if entries and not assume_yes:
         try:
             answer = input("按 y 结束上一次运行并继续启动，其他输入取消: ")
         except (EOFError, KeyboardInterrupt):
@@ -154,44 +120,8 @@ def stop_previous_run(assume_yes=False):
         if answer.strip().lower() not in ("y", "yes"):
             print("[*] 未按 y，保留上一次运行，已取消启动。", flush=True)
             return False
-    roots = []
-    for pid in pids:
-        cur = ppids.get(pid, 0)
-        has_target_ancestor = False
-        seen = set()
-        while cur and cur not in seen:
-            seen.add(cur)
-            if cur in set(pids):
-                has_target_ancestor = True
-                break
-            cur = ppids.get(cur, 0)
-        if not has_target_ancestor:
-            roots.append(pid)
-    for pid in roots:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    deadline = time.time() + 8.0
-    alive = pids
-    while alive and time.time() < deadline:
-        alive = []
-        for pid in pids:
-            try:
-                os.kill(pid, 0)
-                alive.append(pid)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                alive.append(pid)
-        if alive:
-            time.sleep(0.1)
-    for pid in alive:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    if pids:
+    if entries:
+        proc_utils.stop_process_entries(entries)
         shutil.rmtree(COPY_APP, ignore_errors=True)
     return True
 
@@ -323,6 +253,11 @@ def event_line_matches_target(line, specs, titles):
     if specs.get("all"):
         return True
     title_match = re.search(r'\btitle="([^"]*)"', line)
+    if not title_match:
+        title_match = re.search(
+            r'\btitle=(.*?)(?=\s+(?:newMessages|lastMessage|conversation|index|type|fromRemote|arg|reason)=|$)',
+            line,
+        )
     if title_match and title_match.group(1).strip() in specs["names"]:
         return True
     match = re.search(r'\bcid="?([^\s"]+)', line)
@@ -341,6 +276,7 @@ def tail_log(log_path, proc, seconds, child_log=None, started_at=0.0,
     start = time.time()
     title_state = {"offset": 0, "partial": "", "titles": {}}
     target_log = None
+    target_pending = ""
     if target_log_path and target_specs:
         target_log_path.parent.mkdir(parents=True, exist_ok=True)
         target_log = open(target_log_path, "a", encoding="utf-8")
@@ -375,8 +311,13 @@ def tail_log(log_path, proc, seconds, child_log=None, started_at=0.0,
                     if target_log and target_specs:
                         if events_path:
                             update_event_titles(events_path, title_state)
+                        lines = (target_pending + chunk).splitlines(keepends=True)
+                        if lines and not lines[-1].endswith("\n"):
+                            target_pending = lines.pop()
+                        else:
+                            target_pending = ""
                         target_lines = [
-                            line for line in chunk.splitlines(keepends=True)
+                            line for line in lines
                             if event_line_matches_target(line, target_specs, title_state["titles"])
                         ]
                         if target_lines:
@@ -389,6 +330,9 @@ def tail_log(log_path, proc, seconds, child_log=None, started_at=0.0,
             time.sleep(0.2)
     finally:
         if target_log is not None:
+            if target_pending:
+                target_log.write(target_pending)
+                target_log.flush()
             target_log.close()
     return
 

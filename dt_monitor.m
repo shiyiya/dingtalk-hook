@@ -284,17 +284,19 @@ static void schedule_active_image_downloads(NSDictionary *eventDict, id msg) {
             NSString *key = [NSString stringWithFormat:@"%@|%@", a, m];
             pthread_mutex_lock(&g_lock);
             if (!g_image_seen) g_image_seen = [NSMutableSet set];
+            if (g_image_seen.count >= 5000) [g_image_seen removeAllObjects];
             BOOL seen = [g_image_seen containsObject:key];
             if (!seen) [g_image_seen addObject:key];
-            pthread_mutex_unlock(&g_lock);
-            if (seen) continue;
-            scheduled += 1;
             if (!g_image_queue) {
                 g_image_queue = dispatch_queue_create("com.qoder.dtmonitor.image", DISPATCH_QUEUE_SERIAL);
             }
+            dispatch_queue_t imageQueue = g_image_queue;
+            pthread_mutex_unlock(&g_lock);
+            if (seen) continue;
+            scheduled += 1;
             NSString *aa = [a copy];
             NSString *mm = [m copy];
-            dispatch_async(g_image_queue, ^{
+            dispatch_async(imageQueue, ^{
                 download_active_image(mm, aa, cid, mid);
             });
         }
@@ -303,30 +305,33 @@ static void schedule_active_image_downloads(NSDictionary *eventDict, id msg) {
 }
 
 static void log_line(NSString *fmt, ...) {
-    if (!g_log) {
-        const char *env = getenv("DT_MONITOR_LOG");
-        const char *path = (env && env[0]) ? env : "/tmp/dt_monitor.log";
-        g_log = fopen(path, "a");
-        if (!g_log) return;
-    }
     va_list ap;
     va_start(ap, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     pthread_mutex_lock(&g_lock);
-    fprintf(g_log, "%s\n", msg.UTF8String);
-    fflush(g_log);
+    if (!g_log) {
+        const char *env = getenv("DT_MONITOR_LOG");
+        const char *path = (env && env[0]) ? env : "/tmp/dt_monitor.log";
+        g_log = fopen(path, "a");
+    }
+    if (g_log) {
+        fprintf(g_log, "%s\n", msg.UTF8String);
+        fflush(g_log);
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
 static void write_event_json(NSDictionary *event) {
     if (!event) return;
+    pthread_mutex_lock(&g_lock);
     if (!g_events) {
         const char *env = getenv("DT_MONITOR_EVENTS");
-        if (!env || !env[0]) return;
-        g_events = fopen(env, "a");
-        if (!g_events) return;
+        if (env && env[0]) g_events = fopen(env, "a");
     }
+    BOOL ready = g_events != NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (!ready) return;
     @try {
         if (![NSJSONSerialization isValidJSONObject:event]) {
             log_line(@"[event-json] invalid event object");
@@ -339,9 +344,11 @@ static void write_event_json(NSDictionary *event) {
             return;
         }
         pthread_mutex_lock(&g_lock);
-        fwrite(data.bytes, 1, data.length, g_events);
-        fputc('\n', g_events);
-        fflush(g_events);
+        if (g_events) {
+            fwrite(data.bytes, 1, data.length, g_events);
+            fputc('\n', g_events);
+            fflush(g_events);
+        }
         pthread_mutex_unlock(&g_lock);
     } @catch (NSException *ex) {
         log_line(@"[event-json] write error: %@", ex.reason ?: @"?");
@@ -706,12 +713,6 @@ static pthread_mutex_t g_name_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void write_sender_identity(NSString *senderId, NSString *key, NSString *value) {
     if (!senderId.length || !key.length || !value.length) return;
-    if (!g_names) {
-        const char *env = getenv("DT_MONITOR_NAMES");
-        const char *path = (env && env[0]) ? env : "/tmp/dt_monitor.names.jsonl";
-        g_names = fopen(path, "a");
-        if (!g_names) return;
-    }
     NSDictionary *entry = @{
         @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0)),
         @"senderId": senderId,
@@ -721,9 +722,16 @@ static void write_sender_identity(NSString *senderId, NSString *key, NSString *v
     NSData *data = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
     if (!data) return;
     pthread_mutex_lock(&g_lock);
-    fwrite(data.bytes, 1, data.length, g_names);
-    fputc('\n', g_names);
-    fflush(g_names);
+    if (!g_names) {
+        const char *env = getenv("DT_MONITOR_NAMES");
+        const char *path = (env && env[0]) ? env : "/tmp/dt_monitor.names.jsonl";
+        g_names = fopen(path, "a");
+    }
+    if (g_names) {
+        fwrite(data.bytes, 1, data.length, g_names);
+        fputc('\n', g_names);
+        fflush(g_names);
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -787,6 +795,7 @@ static void resolve_sender_name_async(NSString *senderId) {
                 if (mentionId.length) {
                     write_sender_identity(uid, @"mentionId", mentionId);
                     pthread_mutex_lock(&g_name_lock);
+                    if (g_sender_userids.count >= 5000) [g_sender_userids removeAllObjects];
                     g_sender_userids[uid] = mentionId;
                     pthread_mutex_unlock(&g_name_lock);
                 }
@@ -808,6 +817,7 @@ static void resolve_sender_name_async(NSString *senderId) {
                     if (name.length) {
                         write_sender_identity(uid, @"name", name);
                         pthread_mutex_lock(&g_name_lock);
+                        if (g_sender_names.count >= 5000) [g_sender_names removeAllObjects];
                         g_sender_names[uid] = name;
                         [g_sender_pending removeObject:uid];
                         pthread_mutex_unlock(&g_name_lock);
@@ -1303,6 +1313,7 @@ static void cache_conversation_title(NSString *cid, NSString *title) {
         ![title isKindOfClass:[NSString class]] || !title.length) return;
     pthread_mutex_lock(&g_lock);
     if (!g_conv_titles) g_conv_titles = [NSMutableDictionary dictionary];
+    if (g_conv_titles.count >= 5000) [g_conv_titles removeAllObjects];
     g_conv_titles[cid] = title;
     pthread_mutex_unlock(&g_lock);
 }
