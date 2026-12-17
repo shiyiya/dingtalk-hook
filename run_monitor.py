@@ -332,10 +332,11 @@ def main():
     parser.add_argument("--app", default=DEFAULT_APP)
     parser.add_argument("--seconds", type=float, default=0, help="0 表示一直运行")
     parser.add_argument("--isolated-home", action="store_true", help="使用 /tmp/dt_monitor_home 作为 HOME")
-    parser.add_argument("--log", default="/tmp/dt_monitor.log")
-    parser.add_argument("--events", default="/tmp/dt_monitor.events.jsonl", help="结构化事件 JSONL 输出路径")
-    parser.add_argument("--names", default="/tmp/dt_monitor.names.jsonl", help="发送者昵称解析结果 JSONL 输出路径")
-    parser.add_argument("--images", default="/tmp/dt_monitor.images.jsonl", help="主动下载图片结果 JSONL 输出路径")
+    tmp_dir = HERE / "tmp"
+    parser.add_argument("--log", default=str(tmp_dir / "dt_monitor.log"))
+    parser.add_argument("--events", default=str(tmp_dir / "dt_monitor.events.jsonl"), help="结构化事件 JSONL 输出路径")
+    parser.add_argument("--names", default=str(tmp_dir / "dt_monitor.names.jsonl"), help="发送者昵称解析结果 JSONL 输出路径")
+    parser.add_argument("--images", default=str(tmp_dir / "dt_monitor.images.jsonl"), help="主动下载图片结果 JSONL 输出路径")
     parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 onlyLogMatched/replyTargets 的配置文件")
     parser.add_argument("--keep-copy", action="store_true", help="退出后保留临时副本")
     parser.add_argument("-y", "--yes", action="store_true", help="检测到上一次运行时直接结束，不再询问")
@@ -387,6 +388,7 @@ def main():
         env["DT_MONITOR_IMAGES"] = args.images
 
         log_path = Path(args.log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         if log_path.exists():
             log_path.unlink()
         events_path = Path(args.events)

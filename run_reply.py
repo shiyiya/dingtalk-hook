@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LOG_PATH = Path("/tmp/dt_monitor.log")
+LOG_PATH = HERE / "tmp" / "dt_monitor.log"
 COPY_APP = Path("/tmp/PingDingMonitor.app")
 COPY_MARKER = "/tmp/PingDingMonitor.app/Contents/MacOS/DingTalk"
 LOCK_PATH = HERE / ".at_listener.lock"
@@ -231,6 +231,7 @@ def main():
     parser.add_argument("--draft", action="store_true", help="只生成草稿，不自动发送（默认自动发送）")
     parser.add_argument("-y", "--yes", action="store_true", help="检测到上一次运行时直接结束，不再询问")
     args = parser.parse_args()
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     signal_state = {"terminated": False}
 

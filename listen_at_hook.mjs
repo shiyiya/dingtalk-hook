@@ -2,7 +2,7 @@
 // 监听钉钉客户端 hook 输出的结构化事件，筛选群内 @ 消息，调用 qodercli 生成回答，
 // 可选通过统一配置 config.jsonc 中的群机器人 webhook 回复（不使用 dws）。
 //
-// 依赖同目录 run_monitor.py 启动的新版本监听（会写入 /tmp/dt_monitor.events.jsonl）。
+// 依赖同目录 run_monitor.py 启动的新版本监听（会写入 ./tmp/dt_monitor.events.jsonl）。
 // 知识库、qodercli 调用与 webhook 发送逻辑全部在本项目内（knowledge.mjs），不依赖外部项目。
 
 import { parseArgs } from 'node:util';
@@ -248,9 +248,9 @@ async function lookupSenderIdentity(namesPath, senderId, timeoutMs = 1500) {
 async function main() {
   const { values } = parseArgs({ options: {
     config: { type: 'string', default: resolve(workspace, 'config.jsonc') },
-    events: { type: 'string', default: '/tmp/dt_monitor.events.jsonl' },
-    names: { type: 'string', default: '/tmp/dt_monitor.names.jsonl' },
-    images: { type: 'string', default: process.env.DT_MONITOR_IMAGES || '/tmp/dt_monitor.images.jsonl' },
+    events: { type: 'string', default: resolve(workspace, 'tmp', 'dt_monitor.events.jsonl') },
+    names: { type: 'string', default: resolve(workspace, 'tmp', 'dt_monitor.names.jsonl') },
+    images: { type: 'string', default: process.env.DT_MONITOR_IMAGES || resolve(workspace, 'tmp', 'dt_monitor.images.jsonl') },
     cid: { type: 'string', multiple: true },
     'all-groups': { type: 'boolean', default: false },
     send: { type: 'boolean', default: false },
@@ -263,13 +263,13 @@ async function main() {
 
   if (values.help) {
     console.log('用法：node listen_at_hook.mjs [--cid 群cid] [--send] [--filter-only] [--once]');
-    console.log('  默认监听 /tmp/dt_monitor.events.jsonl（由 run_monitor.py 写入），只生成草稿；--send 才通过已配置的群机器人回复。');
+    console.log('  默认监听 ./tmp/dt_monitor.events.jsonl（由 run_monitor.py 写入），只生成草稿；--send 才通过已配置的群机器人回复。');
     console.log('  监听群由 config.jsonc 的 replyTargets 决定（cid 可填群 cid 或群名称）；--cid 可临时覆盖监听范围。');
     console.log('  --all-groups 监听所有群（用于探测群 cid，通常配合 --filter-only）；--cid 可临时覆盖监听范围。');
     console.log('  --filter-only 只输出筛选结果，不调用 qodercli、不发送；--once 处理一条消息后退出。');
     console.log('  --from-start 从事件文件开头读取（默认只处理启动后的新事件）。');
     console.log('  --config 指定统一配置文件（默认同目录 config.jsonc）。');
-    console.log('  --images 指定主动下载图片结果文件（默认 /tmp/dt_monitor.images.jsonl）。');
+    console.log('  --images 指定主动下载图片结果文件（默认 ./tmp/dt_monitor.images.jsonl）。');
     return;
   }
 
@@ -477,6 +477,9 @@ async function main() {
         if (!bot.canUpdateKnowledge(message, effectiveConfig)) {
           reply = '无更新知识库权限，请联系管理员将你的钉钉发送者 ID 或昵称加入白名单。';
           result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowList 白名单' };
+        } else if (effectiveConfig.knowledgeMode === 'online') {
+          reply = '当前已配置在线知识库，请直接在 Qoder 知识库中更新内容。';
+          result = { updated: false, reason: '在线知识库模式不支持群内更新' };
         } else if (!hasMaterial) {
           reply = '请在“更新知识库”后提供需要更新的内容，或回复/引用一条问答消息。';
           result = { updated: false, reason: '缺少更新内容' };

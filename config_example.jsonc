@@ -24,8 +24,15 @@
   "allowTextAtFallback": false,
   // true 时终端日志只显示命中 replyTargets 的事件（全部为 cid 时启用过滤）；false 显示全部事件
   "onlyLogMatched": true,
-  // 本地知识库文件（相对于本项目目录）与知识库 ID
+  // 知识库来源："local" 读取本地 knowledgeFile；"online" 通过 QMind 在线接口直接读取 notebookId 对应知识库
+  "knowledgeMode": "local",
+  // 本地知识库文件（相对于本项目目录，仅 knowledgeMode=local 使用）
   "knowledgeFile": "./knowledge.md",
+  // 在线知识库 token（仅 knowledgeMode=online 使用）：Qoder 个人访问令牌（pt- 开头）
+  // 可直接填写 qmindToken，或改用 qmindTokenFile 指向 token 文件；环境变量 QMIND_TOKEN 优先级更高
+  // "qmindToken": "pt-...",
+  // "qmindTokenFile": "./tmp/qmind-token",
+  // 知识库 ID（local 模式用于校验文件头，online 模式用于调用在线接口）
   "notebookId": "01a239af-1acd-737d-adc2-14aabe6438f4",
   // qodercli 模型（空字符串表示使用默认模型）
   "model": "",
