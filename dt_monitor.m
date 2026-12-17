@@ -1011,19 +1011,19 @@ static uintptr_t find_main_header(void) {
 }
 
 static void hook_msg_service(id self, SEL _cmd, id cid, id newMessages) {
-    log_line(@"[event] msg.service cid=%@ newMessages=%@", safe_desc(cid), messages_summary(newMessages));
+    log_line(@"[event] msg.service cid=%@ title=%@ newMessages=%@", safe_desc(cid), lookup_conversation_title(cid) ?: @"-", messages_summary(newMessages));
     emit_messages_event(@"msg.service", cid, newMessages, nil);
     ((void (*)(id, SEL, id, id))g_orig[0])(self, _cmd, cid, newMessages);
 }
 
 static void hook_msg_conv_model(id self, SEL _cmd, id service, id cid, id newMessages) {
-    log_line(@"[event] msg.convModel cid=%@ newMessages=%@", safe_desc(cid), messages_summary(newMessages));
+    log_line(@"[event] msg.convModel cid=%@ title=%@ newMessages=%@", safe_desc(cid), lookup_conversation_title(cid) ?: @"-", messages_summary(newMessages));
     emit_messages_event(@"msg.convModel", cid, newMessages, prop_obj(self, "conversation"));
     ((void (*)(id, SEL, id, id, id))g_orig[1])(self, _cmd, service, cid, newMessages);
 }
 
 static void hook_msg_conv_list_model(id self, SEL _cmd, id service, id cid, id newMessages) {
-    log_line(@"[event] msg.convListModel cid=%@ newMessages=%@", safe_desc(cid), messages_summary(newMessages));
+    log_line(@"[event] msg.convListModel cid=%@ title=%@ newMessages=%@", safe_desc(cid), lookup_conversation_title(cid) ?: @"-", messages_summary(newMessages));
     emit_messages_event(@"msg.convListModel", cid, newMessages, nil);
     ((void (*)(id, SEL, id, id, id))g_orig[2])(self, _cmd, service, cid, newMessages);
 }
@@ -1046,7 +1046,7 @@ static void hook_conversation_did_delete(id self, SEL _cmd, id arg) {
 }
 
 static void hook_list_model_did_delete(id self, SEL _cmd, id service, id cid) {
-    log_line(@"[event] conv.listModelDidDelete cid=%@", safe_desc(cid));
+    log_line(@"[event] conv.listModelDidDelete cid=%@ title=%@", safe_desc(cid), lookup_conversation_title(cid) ?: @"-");
     ((void (*)(id, SEL, id, id))g_orig[6])(self, _cmd, service, cid);
 }
 
@@ -1075,16 +1075,17 @@ static id resolve_full_message_for_last(id cid, id lastMessage) {
 }
 
 static void hook_last_message_updated(id self, SEL _cmd, id service, id cid, id lastMessage, long long newIndex, BOOL rollback) {
-    log_line(@"[event] conv.lastMessageUpdated cid=%@ lastMessage=%@ newIndex=%lld rollback=%d",
-             safe_desc(cid), message_summary(lastMessage), newIndex, rollback);
+    NSString *eventTitle = lookup_conversation_title(cid) ?: @"-";
+    log_line(@"[event] conv.lastMessageUpdated cid=%@ title=%@ lastMessage=%@ newIndex=%lld rollback=%d",
+             safe_desc(cid), eventTitle, message_summary(lastMessage), newIndex, rollback);
     id fullMessage = nil;
     id selfFlag = prop_obj(lastMessage, "isSelf");
     if ([selfFlag respondsToSelector:@selector(boolValue)] && [selfFlag boolValue]) {
         fullMessage = resolve_full_message_for_last(cid, lastMessage);
     }
     if (fullMessage) {
-        log_line(@"[event] lastMessage resolved full cid=%@ localId=%@ messageId=%@",
-                 safe_desc(cid), prop_string(fullMessage, "localId") ?: @"?",
+        log_line(@"[event] lastMessage resolved full cid=%@ title=%@ localId=%@ messageId=%@",
+                 safe_desc(cid), eventTitle, prop_string(fullMessage, "localId") ?: @"?",
                  prop_string(fullMessage, "messageId") ?: @"?");
         emit_messages_event(@"msg.service", cid, @[fullMessage], nil);
     } else {
@@ -1242,12 +1243,25 @@ static void self_send_handle_file(NSString *path) {
                     self_send_write_result(base, @{@"ok": @NO, @"error": error ?: @"发送失败"});
                 }
             };
-            void (^completion)(id, id) = ^(id message, id error) {
-                if (message && (!error || error == (id)[NSNull null])) {
+            void (^completion)(id, id) = ^(id first, id second) {
+                id firstObj = first == (id)[NSNull null] ? nil : first;
+                id secondObj = second == (id)[NSNull null] ? nil : second;
+                log_line(@"[self-send] callback first=%@ second=%@",
+                         firstObj ? NSStringFromClass([firstObj class]) : @"nil",
+                         secondObj ? NSStringFromClass([secondObj class]) : @"nil");
+                NSError *error = nil;
+                if ([firstObj isKindOfClass:[NSError class]]) error = firstObj;
+                if ([secondObj isKindOfClass:[NSError class]]) error = error ?: secondObj;
+                id message = nil;
+                if (!error) {
+                    message = firstObj ?: secondObj;
+                }
+                if (message && !error) {
                     finish(YES, nil);
                     return;
                 }
-                finish(NO, message ? @"客户端返回发送错误" : @"客户端未返回已发送消息");
+                finish(NO, error ? (error.localizedDescription ?: @"客户端返回发送错误")
+                                 : @"客户端未返回已发送消息");
             };
             ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sendSel, text, cid, [completion copy]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),

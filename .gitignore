@@ -8,3 +8,5 @@ config.jsonc
 .message-state.json
 .message-state.json.*.tmp
 tmp/
+.archive-state.json
+log/

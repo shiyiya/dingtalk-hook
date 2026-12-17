@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LOG_PATH = HERE / "tmp" / "dt_monitor.log"
+LOG_PATH = HERE / "log" / "dt_monitor.log"
 COPY_APP = Path("/tmp/PingDingMonitor.app")
 COPY_MARKER = "/tmp/PingDingMonitor.app/Contents/MacOS/DingTalk"
 LOCK_PATH = HERE / ".at_listener.lock"

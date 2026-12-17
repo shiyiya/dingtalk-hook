@@ -3,8 +3,6 @@
   "atTargets": [""],
   // 本机登录账号自己的发送者 ID：本地发出的 isSelf 消息没有 senderId，用它补全发送者身份
   "selfAccountSenderIds": [],
-  // 允许通过“更新知识库”指令更新本地 knowledge.md 的白名单（发送者 ID 或昵称混填，命中任一即可；留空时禁止任何人更新）
-  "knowledgeUpdateAllowList": [],
   // 监听与回复的群配置（唯一来源）；每项 cid 可填群 cid 或群名称
   // true 时监听所有群（用于探测群 cid，通常配合 --filter-only；仍受 atTargets 约束）
   "listenAllGroups": false,
@@ -22,8 +20,15 @@
   ],
   // 没有 atOpenIds 元数据时是否退化用正文开头的 @ 判断（默认 false，避免误判和自回复循环）
   "allowTextAtFallback": false,
-  // true 时终端日志只显示命中 replyTargets 的事件（全部为 cid 时启用过滤）；false 显示全部事件
-  "onlyLogMatched": true,
+  // 自动归档：对 replyTargets 群内人工引用回复、含具体技术命令/快捷键或 @ 机器人的消息判断是否整理为 FAQ 写入知识库（默认关闭）
+  "autoArchive": {
+    // true 时开启自动归档
+    "enabled": false,
+    // 在线知识库中保存自动归档 FAQ 的独立 Markdown 源标题；首次归档自动创建，之后更新该源
+    "sourceTitle": "群内自动归档",
+    // 可选：直接指定在线归档源 sourceId；留空时按 sourceTitle 查找或创建
+    "sourceId": "",
+  },
   // 知识库来源："local" 读取本地 knowledgeFile；"online" 通过 QMind 在线接口直接读取 notebookId 对应知识库
   "knowledgeMode": "local",
   // 本地知识库文件（相对于本项目目录，仅 knowledgeMode=local 使用）

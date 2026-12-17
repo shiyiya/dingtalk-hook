@@ -2,13 +2,14 @@
 // 监听钉钉客户端 hook 输出的结构化事件，筛选群内 @ 消息，调用 qodercli 生成回答，
 // 可选通过统一配置 config.jsonc 中的群机器人 webhook 回复（不使用 dws）。
 //
-// 依赖同目录 run_monitor.py 启动的新版本监听（会写入 ./tmp/dt_monitor.events.jsonl）。
+// 依赖同目录 run_monitor.py 启动的新版本监听（会写入 ./log/dt_monitor.events.jsonl）。
 // 知识库、qodercli 调用与 webhook 发送逻辑全部在本项目内（knowledge.mjs），不依赖外部项目。
 
 import { parseArgs } from 'node:util';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readFile, stat, open, unlink } from 'node:fs/promises';
+import { readFile, writeFile, rename, stat, open, unlink } from 'node:fs/promises';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as bot from './knowledge.mjs';
 import * as imageSupport from './image_support.mjs';
@@ -111,11 +112,57 @@ function isAtMe(msg, text, atTargets, allowTextAtFallback) {
   return false;
 }
 
+function quotedSenderNames(msg) {
+  const names = new Set();
+  const add = value => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim().replace(/^@/u, '');
+    if (!trimmed) return;
+    names.add(trimmed);
+    const normalized = normalizeMentionName(trimmed);
+    if (normalized) names.add(normalized);
+  };
+  const attachments = Array.isArray(msg?.messageContent?.attachments) ? msg.messageContent.attachments : [];
+  for (const attachment of attachments) {
+    let ext = attachment?.extension;
+    if (typeof ext === 'string') {
+      try { ext = JSON.parse(ext); } catch { ext = null; }
+    }
+    if (!ext || typeof ext !== 'object' || Array.isArray(ext)) continue;
+    add(ext.sourceNick);
+    add(ext.sourceName);
+    if (typeof ext.markdown === 'string') {
+      for (const line of ext.markdown.split('\n').slice(0, 3)) {
+        const matched = line.match(/^\s*>\s*#{1,6}\s*@?([^\n]+)$/u);
+        if (!matched) continue;
+        add(matched[1].trim());
+        break;
+      }
+    }
+  }
+  return names;
+}
+
+function isQuoteAutoMentionOnly(msg, text, atTargets) {
+  const quotedNames = quotedSenderNames(msg);
+  if (!quotedNames.size || !atTargets.length) return false;
+  const isQuoted = value => [...quotedNames].some(name => mentionNameMatches(value, name));
+  const entries = mentionEntries(msg?.atOpenIds);
+  if (entries.length > 0) {
+    const matched = entries.filter(entry => atTargets.some(target => mentionNameMatches(entry, target)));
+    return matched.length > 0 && matched.every(isQuoted);
+  }
+  const matched = atTargets.filter(target => textMentionsName(text, target));
+  return matched.length > 0 && matched.every(isQuoted);
+}
+
 function looksLikeGeneratedReply(text) {
   return typeof text === 'string' &&
     text.includes('\n\n问题：') &&
     text.includes('\n\n--------------------\n\n');
 }
+
+const TECHNICAL_COMMAND = /`[^`]+`|(?<![\w:/])\/[a-z][\w-]*(?=\s|$)|\b[a-z][\w.-]*[^\n]{0,256}[ \t]+--[a-z][\w-]*|\b(?:sudo|bash|sh|python3?|pip3?|npm|npx|pnpm|yarn|git|docker|kubectl|curl|wget|uv|opencode|qoder|ollama|systemctl|chmod|export|source)\s+\S+|\b(?:ctrl|alt|cmd|shift)\s*[+\uff0b ]?\s*(?:[a-z0-9]|[\u2190-\u2193\u2b05-\u2b07])/iu;
 
 function matchReplyTarget(cid, title, targets) {
   if (!targets.length) return { status: 'match', target: null };
@@ -248,9 +295,10 @@ async function lookupSenderIdentity(namesPath, senderId, timeoutMs = 1500) {
 async function main() {
   const { values } = parseArgs({ options: {
     config: { type: 'string', default: resolve(workspace, 'config.jsonc') },
-    events: { type: 'string', default: resolve(workspace, 'tmp', 'dt_monitor.events.jsonl') },
-    names: { type: 'string', default: resolve(workspace, 'tmp', 'dt_monitor.names.jsonl') },
-    images: { type: 'string', default: process.env.DT_MONITOR_IMAGES || resolve(workspace, 'tmp', 'dt_monitor.images.jsonl') },
+    events: { type: 'string', default: resolve(workspace, 'log', 'dt_monitor.events.jsonl') },
+    names: { type: 'string', default: resolve(workspace, 'log', 'dt_monitor.names.jsonl') },
+    images: { type: 'string', default: process.env.DT_MONITOR_IMAGES || resolve(workspace, 'log', 'dt_monitor.images.jsonl') },
+    'target-log': { type: 'string', default: resolve(workspace, 'log', 'dingtalk_reply_targets.log') },
     cid: { type: 'string', multiple: true },
     'all-groups': { type: 'boolean', default: false },
     send: { type: 'boolean', default: false },
@@ -263,18 +311,31 @@ async function main() {
 
   if (values.help) {
     console.log('用法：node listen_at_hook.mjs [--cid 群cid] [--send] [--filter-only] [--once]');
-    console.log('  默认监听 ./tmp/dt_monitor.events.jsonl（由 run_monitor.py 写入），只生成草稿；--send 才通过已配置的群机器人回复。');
+    console.log('  默认监听 ./log/dt_monitor.events.jsonl（由 run_monitor.py 写入），只生成草稿；--send 才通过已配置的群机器人回复。');
     console.log('  监听群由 config.jsonc 的 replyTargets 决定（cid 可填群 cid 或群名称）；--cid 可临时覆盖监听范围。');
     console.log('  --all-groups 监听所有群（用于探测群 cid，通常配合 --filter-only）；--cid 可临时覆盖监听范围。');
     console.log('  --filter-only 只输出筛选结果，不调用 qodercli、不发送；--once 处理一条消息后退出。');
     console.log('  --from-start 从事件文件开头读取（默认只处理启动后的新事件）。');
     console.log('  --config 指定统一配置文件（默认同目录 config.jsonc）。');
-    console.log('  --images 指定主动下载图片结果文件（默认 ./tmp/dt_monitor.images.jsonl）。');
+    console.log('  --images 指定主动下载图片结果文件（默认 ./log/dt_monitor.images.jsonl）。');
+    console.log('  --target-log 指定仅监听目标日志文件（默认 ./log/dingtalk_reply_targets.log）。');
     return;
   }
 
   const pollMs = Number(values['poll-ms']);
   if (!Number.isSafeInteger(pollMs) || pollMs <= 0) throw new Error('--poll-ms 必须是正整数');
+
+  const targetLogPath = resolve(values['target-log']);
+  try {
+    mkdirSync(dirname(targetLogPath), { recursive: true });
+  } catch {}
+  const logTarget = obj => {
+    const line = JSON.stringify(obj);
+    console.log(line);
+    try {
+      appendFileSync(targetLogPath, `${line}\n`);
+    } catch {}
+  };
 
   const unifiedConfigPath = resolve(values.config);
   let rawConfig;
@@ -289,13 +350,13 @@ async function main() {
   }
   const listenerConfig = rawConfig;
 
-  const onlyLogMatched = listenerConfig.onlyLogMatched === true;
   const listenAllGroups = values['all-groups'] || listenerConfig.listenAllGroups === true;
   const atTargets = asStringArray(listenerConfig.atTargets, 'atTargets');
   const selfAccountSenderIds = asStringArray(listenerConfig.selfAccountSenderIds, 'selfAccountSenderIds');
   const allowTextAtFallback = listenerConfig.allowTextAtFallback === true;
 
   const baseConfig = { ...bot.validateConfig(rawConfig) };
+  const autoArchiveEnabled = baseConfig.autoArchive?.enabled === true;
   const replyTargets = new Map();
   for (const target of baseConfig.replyTargets) {
     const cid = target.cid.trim();
@@ -315,6 +376,8 @@ async function main() {
       ? asStringArray(values.cid, '--cid').map(cid => ({ cid, selfReply: false }))
       : [...replyTargets.values()];
   const statePath = resolve(workspace, '.message-state.json');
+  const archiveStatePath = resolve(workspace, '.archive-state.json');
+  let archiveState = null;
 
   const controller = new AbortController();
   let stopRequested = false;
@@ -333,6 +396,111 @@ async function main() {
   const ignored = new Set();
   const sentTexts = [];
   let acceptedCount = 0;
+
+  async function getArchiveState() {
+    if (!archiveState) archiveState = await readState(archiveStatePath);
+    return archiveState;
+  }
+
+  async function recordArchiveResult(key, result) {
+    const stateObject = await getArchiveState();
+    stateObject[createHash('sha256').update(key).digest('hex')] = {
+      status: result.archived ? 'archived' : 'skipped',
+      at: new Date().toISOString(),
+    };
+    const entries = Object.entries(stateObject)
+      .sort((a, b) => String(a[1]?.at || '').localeCompare(String(b[1]?.at || '')));
+    while (entries.length > 1000) {
+      const [oldKey] = entries.shift();
+      delete stateObject[oldKey];
+    }
+    const temp = `${archiveStatePath}.${process.pid}.tmp`;
+    await writeFile(temp, JSON.stringify(stateObject), { mode: 0o600 });
+    await rename(temp, archiveStatePath);
+  }
+
+  async function handleArchiveCandidate({
+    cid, title, messageId, text, quotedText, key, senderId, senderName,
+    occurredAt, imageInfos, hasImages, effectiveConfig,
+  }) {
+    const senderLabel = senderName || senderId;
+    if (values['filter-only']) {
+      logTarget({
+        type: 'archive_candidate', cid, title, messageId, sender: senderLabel,
+        quotedLength: quotedText.length, replyLength: text.length,
+        ...(hasImages ? { imageCount: imageInfos.length } : {}),
+      });
+      return { handled: true };
+    }
+    const stateKey = createHash('sha256').update(key).digest('hex');
+    const currentState = await getArchiveState();
+    if (Object.hasOwn(currentState, stateKey)) return { handled: true };
+    logTarget({
+      type: 'archive_candidate', cid, title, messageId, sender: senderLabel,
+      quotedLength: quotedText.length, replyLength: text.length,
+      ...(hasImages ? { imageCount: imageInfos.length } : {}),
+    });
+    const logResult = async result => {
+      logTarget({
+        type: 'knowledge_archive', cid, groupTitle: title, messageId,
+        sender: senderLabel, ...(hasImages ? { imageCount: imageInfos.length } : {}), ...result,
+      });
+      await recordArchiveResult(key, result).catch(error => {
+        console.error(`归档状态保存失败：${JSON.stringify(bot.redactLog(String(error?.message ?? error), baseConfig)).slice(0, 300)}`);
+      });
+    };
+    if (text.length > 6000) {
+      await logResult({ archived: false, reason: '人工答复正文超过 6000 字符' });
+      return { handled: true };
+    }
+    if (bot.containsSensitive(`${quotedText}\n${text}`)) {
+      await logResult({ archived: false, reason: '内容包含疑似密钥，已跳过归档' });
+      return { handled: true };
+    }
+    let imageResult = { paths: [], errors: [], cleanup: async () => {} };
+    let imageText = '';
+    try {
+      if (hasImages) {
+        try {
+          imageResult = await imageSupport.resolveImages(imageInfos, controller.signal, {
+            anchorMs: occurredAt,
+            messageId,
+            imagesPath: resolve(values.images),
+          });
+        } catch (error) {
+          if (controller.signal.aborted) throw error;
+          imageResult.errors.push(String(error?.message ?? error).slice(0, 200));
+        }
+        for (const err of imageResult.errors) {
+          console.error(`归档图片读取失败：${bot.redactLog(err, effectiveConfig).slice(0, 300)}`);
+        }
+        if (imageResult.paths.length) {
+          try {
+            const recognized = await bot.describeImages(imageResult.paths, effectiveConfig, controller.signal);
+            imageText = [recognized.description, recognized.text].filter(Boolean).join('\n');
+          } catch (error) {
+            if (controller.signal.aborted) throw error;
+            console.error(`归档图片识别失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 300)}`);
+          }
+        }
+      }
+      const result = await bot.archiveKnowledge({
+        question: quotedText,
+        reply: text,
+        groupTitle: title,
+        occurredAt,
+        sender: senderLabel,
+      }, effectiveConfig, controller.signal, { attachments: imageResult.paths, imageText });
+      await logResult(result);
+      return { handled: result.archived === true || result.duplicate === true };
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      console.error(`知识库自动归档失败：${JSON.stringify(bot.redactLog(String(error?.message ?? error), baseConfig)).slice(0, 500)}`);
+      return { handled: false };
+    } finally {
+      await imageResult.cleanup();
+    }
+  }
 
   async function handleMessage(msg, event) {
     if (!msg || typeof msg !== 'object') return;
@@ -361,11 +529,10 @@ async function main() {
       return;
     }
 
-    if (!isAtMe(msg, text, atTargets, allowTextAtFallback)) {
-      ignored.add(key);
-      return;
-    }
-
+    const quotedText = autoArchiveEnabled ? bot.extractQuotedMessageText(msg) : '';
+    const atMe = isAtMe(msg, text, atTargets, allowTextAtFallback);
+    const quoteAutoMention = autoArchiveEnabled && atMe && !!quotedText
+      && isQuoteAutoMentionOnly(msg, text, atTargets);
     if (looksLikeGeneratedReply(rawText) || sentTexts.some(t => text.includes(t))) {
       ignored.add(key);
       return;
@@ -377,6 +544,37 @@ async function main() {
     const identity = await lookupSenderIdentity(resolve(values.names), senderId);
     let senderName = typeof msg.senderName === 'string' ? msg.senderName.trim() : '';
     if (!senderName) senderName = identity.name;
+
+    // 与 redzone-poller 主模式一致：人工引用回复、含具体技术命令/快捷键或 @ 机器人的消息都先判断归档。
+    const archiveCandidate = autoArchiveEnabled
+      && (!!quotedText || TECHNICAL_COMMAND.test(text) || atMe);
+    if (archiveCandidate) {
+      const createdAt = Number(msg.createdAtMsec);
+      const occurredAt = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number(event.ts) || Date.now());
+      const messageId = key.split('\u0000')[1];
+      const effectiveConfig = {
+        ...baseConfig,
+        conversationIds: [cid],
+        replyConversationId: cid,
+      };
+      seenAccepted.add(key);
+      const archiveOutcome = await handleArchiveCandidate({
+        cid, title, messageId, text, quotedText, key, senderId, senderName,
+        occurredAt, imageInfos, hasImages, effectiveConfig,
+      });
+      if (archiveOutcome?.handled) {
+        if (values.once) stopRequested = true;
+        return;
+      }
+      if (!atMe || quoteAutoMention) {
+        ignored.add(key);
+        if (values.once) stopRequested = true;
+        return;
+      }
+    } else if (!atMe || quoteAutoMention) {
+      ignored.add(key);
+      return;
+    }
 
     seenAccepted.add(key);
     const createdAt = Number(msg.createdAtMsec);
@@ -408,24 +606,21 @@ async function main() {
     };
 
     const question = bot.questionFrom(message, effectiveConfig, Date.now(), reason => {
-      if (!onlyLogMatched) {
-        console.log(JSON.stringify({
-          type: 'message_skipped', cid, title, messageId: message.messageId,
-          contentType: typeof message.content, reason,
-        }));
-      }
+      logTarget({
+        type: 'message_skipped', cid, title, messageId: message.messageId,
+        contentType: typeof message.content, reason,
+      });
     });
     if (!question) return;
 
     acceptedCount += 1;
-    console.log(JSON.stringify({
+    logTarget({
       type: 'message_accepted', cid, title, messageId: message.messageId,
       sender: message.sender, question,
       ...(hasImages ? { imageCount: imageInfos.length } : {}),
       atOpenIds: mentionEntries(msg.atOpenIds),
-    }));
+    });
 
-    const updateCommand = bot.parseKnowledgeUpdateCommand(question);
     if (values['filter-only']) {
       if (values.once) stopRequested = true;
       return;
@@ -457,75 +652,31 @@ async function main() {
           if (controller.signal.aborted) throw error;
           console.error(`图片识别失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 300)}`);
         }
-        console.log(JSON.stringify({
+        logTarget({
           type: 'image_resolved', cid, messageId: message.messageId,
           count: imageResult.paths.length, recognized: !!imageText,
-        }));
+        });
       }
     }
 
     try {
-      let reply;
-      let draftLog;
-      if (updateCommand) {
-        let result;
-        const quotedText = bot.extractQuotedMessageText(msg);
-        let material = updateCommand.material;
-        if (quotedText) material = material ? `${material}\n\n[被回复的消息原文]\n${quotedText}` : `[被回复的消息原文]\n${quotedText}`;
-        if (imageText) material = material ? `${material}\n\n[图片识别内容]\n${imageText}` : `[图片识别内容]\n${imageText}`;
-        const hasMaterial = !!material.trim() || imageResult.paths.length > 0;
-        if (!bot.canUpdateKnowledge(message, effectiveConfig)) {
-          reply = '无更新知识库权限，请联系管理员将你的钉钉发送者 ID 或昵称加入白名单。';
-          result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowList 白名单' };
-        } else if (effectiveConfig.knowledgeMode === 'online') {
-          reply = '当前已配置在线知识库，请直接在 Qoder 知识库中更新内容。';
-          result = { updated: false, reason: '在线知识库模式不支持群内更新' };
-        } else if (!hasMaterial) {
-          reply = '请在“更新知识库”后提供需要更新的内容，或回复/引用一条问答消息。';
-          result = { updated: false, reason: '缺少更新内容' };
-        } else {
-          try {
-            const updateMaterial = material.trim() || '请根据附带图片中的内容更新知识库。';
-            result = await bot.updateKnowledge(updateMaterial, effectiveConfig, controller.signal, undefined, imageResult.paths);
-          } catch (error) {
-            if (controller.signal.aborted) throw error;
-            console.error(`知识库更新失败：${bot.redactLog(String(error?.message ?? error), effectiveConfig).slice(0, 500)}`);
-            result = { updated: false, reason: '处理失败，请稍后重试或查看监听日志' };
-          }
-          reply = result.updated
-            ? `知识库已更新《${result.title}》：${result.summary}`
-            : `未更新知识库：${result.reason}`;
-        }
-        bot.validateReply(reply);
-        console.log(JSON.stringify({
-          type: 'knowledge_update', cid, messageId: message.messageId, sender: message.sender,
-          ...(hasImages ? { imageCount: imageResult.paths.length } : {}),
-          hasQuotedContext: !!quotedText, quotedLength: quotedText.length, ...result,
-        }));
-        draftLog = {
-          type: 'draft', kind: 'knowledge_update', cid, title, messageId: message.messageId,
-          sender: message.sender, question, supported: !!result.updated,
-          sourceIds: result.sourceId ? [result.sourceId] : [], answer: reply, text: reply, update: result,
-        };
-      } else {
-        const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
-        const draft = await bot.answerQuestion(
-          question, documents, effectiveConfig, controller.signal, undefined, imageResult.paths, imageText,
-        );
-        reply = bot.replyText(draft, documents);
-        draftLog = {
-          type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
-          ...(hasImages ? { imageCount: imageResult.paths.length, imageDescription } : {}),
-          question, ...draft, text: reply,
-        };
-      }
-      console.log(JSON.stringify(draftLog));
+      const documents = await bot.loadKnowledge(effectiveConfig, controller.signal);
+      const draft = await bot.answerQuestion(
+        question, documents, effectiveConfig, controller.signal, undefined, imageResult.paths, imageText,
+      );
+      const reply = bot.replyText(draft, documents);
+      const draftLog = {
+        type: 'draft', cid, title, messageId: message.messageId, sender: message.sender,
+        ...(hasImages ? { imageCount: imageResult.paths.length, imageDescription } : {}),
+        question, ...draft, text: reply,
+      };
+      logTarget(draftLog);
 
-      if (!updateCommand && !draftLog.supported) {
-        console.log(JSON.stringify({
+      if (!draftLog.supported) {
+        logTarget({
           type: 'send_skipped', cid, messageId: message.messageId,
           reason: '没有找到知识库依据，不回复',
-        }));
+        });
         if (values.once) stopRequested = true;
         return;
       }
@@ -549,14 +700,14 @@ async function main() {
           const sent = await bot.submitReply(
             message, reply, sendConfig, state, statePath, controller.signal, fetch,
           );
-          console.log(JSON.stringify({
+          logTarget({
             type: 'send_submitted', cid, messageId: message.messageId, status: sent.status,
-          }));
+          });
         } else {
-          console.log(JSON.stringify({
+          logTarget({
             type: 'send_skipped', messageId: message.messageId,
             reason: `消息所在群 cid=${cid} 不在 replyTargets 中`,
-          }));
+          });
         }
       }
       if (values.once) stopRequested = true;
@@ -621,7 +772,7 @@ async function main() {
     }
     console.error(`监听事件文件：${eventsPath}`);
     console.error(`模式：${values['filter-only'] ? '仅筛选' : values.send ? '草稿并自动回复' : '仅草稿，不发送'}`);
-    console.error(`目标群：${listenAllGroups ? '(所有群)' : listenTargets.length ? listenTargets.map(target => target.cid).join(', ') : '(未配置)'}；回复配置：${replyTargets.size ? [...replyTargets.keys()].join(', ') : '(未配置)'}；日志模式：${onlyLogMatched ? '仅命中监听' : '全部'}`);
+    console.error(`目标群：${listenAllGroups ? '(所有群)' : listenTargets.length ? listenTargets.map(target => target.cid).join(', ') : '(未配置)'}；回复配置：${replyTargets.size ? [...replyTargets.keys()].join(', ') : '(未配置)'}`);
 
     while (!stopRequested && !controller.signal.aborted) {
       let info;

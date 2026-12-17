@@ -4,9 +4,9 @@
 - `run_monitor.py`：一键可运行副本监听脚本，自动复制客户端为临时副本 `/tmp/PingDingMonitor.app`、嵌入 `dt_monitor.dylib`、重签并启动，实时打印消息/会话事件。
 - `hook_original.py`：可回滚地注入原客户端包（`--apply` / `--restore` / `--status`），已在临时克隆副本验证注入和恢复。
 - `ORIGINAL_HOOK_REPORT.md`：直接 hook 原客户端的尝试记录、AMFI 拒绝证据与可行方案。
-- `dt_monitor.m` / `dt_monitor.dylib`：监听注入库，只读观察并写日志和结构化事件（`DT_MONITOR_EVENTS`，默认 `/tmp/dt_monitor.events.jsonl`），不修改参数。
-- `listen_at_hook.mjs` / `config.jsonc` / `knowledge.mjs` / `image_support.mjs`：读取结构化事件，筛选指定群内 @ 消息（支持图片消息），使用本项目内置的知识库检索与 `qodercli` 问答逻辑生成回复；加 `--send` 才通过统一 `config.jsonc` 配置的群机器人 webhook 回复，不使用 `dws`；群机器人回复不附带 @ 提醒。`config.jsonc` 统一保存监听群、回复群、知识库与 webhook 配置；`knowledge.md`、`.message-state.json` 均在 `dingtalk-hook` 目录内，不依赖外部项目。触发“更新知识库”时，若消息回复/引用了某条消息，会提取被引用消息原文（如机器人回复中包含的原问题与回答）一并交给 AI 分析更新。
-- `run_reply.py`：一键启动器，自动启动监控副本（等 `[ready]` 后）再启动回复监听，默认自动回复；`--draft` 只生成草稿；Ctrl-C 一起停止并清理。启动前会检查已有监控/监听进程，避免覆盖运行中的副本。
+- `dt_monitor.m` / `dt_monitor.dylib`：监听注入库，只读观察并写日志和结构化事件（`DT_MONITOR_EVENTS`，本项目默认 `log/dt_monitor.events.jsonl`），不修改参数。
+- `listen_at_hook.mjs` / `config.jsonc` / `knowledge.mjs` / `image_support.mjs`：读取结构化事件，筛选指定群内 @ 消息（支持图片消息），按需先自动归档到知识库，再用本项目内置的知识库检索与 `qodercli` 问答逻辑生成回复；加 `--send` 才通过 `config.jsonc` 配置的群机器人 webhook 或 `selfReply` 本机账号接口回复，不使用 `dws`；解析到发送者 `mentionId` 时会携带 @ 元数据。`config.jsonc` 统一保存监听群、回复群、知识库、自动归档与 webhook 配置；`knowledge.md`（local 知识库）、`.message-state.json`、`.archive-state.json` 与日志均在 `dingtalk-hook` 目录内，不依赖外部项目。
+- `run_reply.py`：一键启动器，自动启动监控副本（等 `[ready]` 后）再启动回复监听，默认自动回复；`--draft` 只生成草稿；`-y` 在检测到已有运行时直接结束旧进程。按 Ctrl-C 一起停止并清理。启动前会检查已有监控/监听进程，避免覆盖运行中的副本。
 - `hook_dingtalk.js`：Frida 只读 Hook 脚本（仅观察参数，不修改调用）。
 - `run_hooks.py`：Frida 启动器，自动拼接 ObjC bridge 并附加到指定 PID。
 - `dt_probe.m` / `dt_probe.dylib`：隔离副本动态核对用诊断库。
@@ -19,8 +19,8 @@ python3 run_monitor.py
 ```
 1. 脚本检测到原客户端正在运行时会提示先退出原客户端（⌘Q），然后按回车继续。
 2. 脚本启动 `/tmp/PingDingMonitor.app` 副本并实时打印日志；若副本需要登录，在副本窗口登录测试账号。首次启动到出现 `[ready] all 15 hooks installed` 可能需要 10–35 秒。
-3. 另一个账号发送消息后，终端会出现 `[event] msg.service ...` / `[event] msg.convModel ...` / `[event] msg.convListModel ...`，包含 `cid`、消息 `messageId`/`senderId`/`text` 等。
-4. 按 Ctrl-C 结束并清理副本；临时日志为 `/tmp/dt_monitor.log`，客户端 stderr 为 `/tmp/dt_monitor.child.log`。若副本异常退出，终端会打印退出信号、客户端输出尾部及崩溃报告路径。
+3. 另一个账号发送消息后，终端会出现 `[event] msg.service ...` / `[event] msg.convModel ...` / `[event] msg.convListModel ...`，包含 `cid`、`title`（群标题）、消息 `messageId`/`senderId`/`text` 等。
+4. 按 Ctrl-C 结束并清理副本；默认日志为 `log/dt_monitor.log`，客户端 stderr 为 `log/dt_monitor.child.log`，结构化事件为 `log/dt_monitor.events.jsonl`，仅监听目标日志为 `log/dingtalk_reply_targets.log`。若副本异常退出，终端会打印退出信号、客户端输出尾部及崩溃报告路径。
 5. 不想退出原客户端或使用独立登录态时运行 `python3 run_monitor.py --isolated-home`，在副本窗口登录测试账号即可。
 
 ## 运行验证结果
@@ -74,17 +74,28 @@ python3 run_monitor.py
 cd /Users/yii/code/dingtalk-hook
 python3 run_reply.py          # 监控副本 + 群内 @ 自动回复
 python3 run_reply.py --draft  # 只生成草稿，不发送
+# 后台运行并写完整日志：
+mkdir -p log && nohup python3 run_reply.py -y >> log/dingtalk_reply_run.log 2>&1 &
 ```
-`run_reply.py` 会先启动 `run_monitor.py`，等日志出现 `[ready] all 15 hooks installed` 后再启动 `listen_at_hook.mjs`（默认带 `--send`）；按 Ctrl-C 同时停止两者并清理临时副本。若检测到已有监控副本或回复监听在运行，会拒绝启动并提示先 Ctrl-C 原进程。
+`run_reply.py` 会先启动 `run_monitor.py`，等日志出现 `[ready] all 15 hooks installed` 后再启动 `listen_at_hook.mjs`（默认带 `--send`）；按 Ctrl-C 同时停止两者并清理临时副本。若检测到已有监控副本或回复监听在运行，会询问是否按 `y` 结束；加 `-y` 自动结束，不再询问。`run_reply.py` 本身不写固定日志文件，完整输出由外层重定向到 `log/dingtalk_reply_run.log`；只看监听目标时请查看 `log/dingtalk_reply_targets.log`。
 
 ### 分开启动与发现群
-1. 重新启动监控以加载新版 dylib：`python3 run_monitor.py`；启动后会生成结构化事件 `/tmp/dt_monitor.events.jsonl`。
-2. 发现目标群：在监控运行的前提下，将 `listenAllGroups` 设为 `true`（或运行 `node listen_at_hook.mjs --all-groups --filter-only`），另开终端运行 `node listen_at_hook.mjs --filter-only`，在目标群 @ 后从输出的 `message_accepted` 行复制 `cid`（群标题也会一并输出）。`listenAllGroups` 下监听不受 `onlyLogMatched` 和 `replyTargets` 限制，但日志过滤会关闭并仍受 `atTargets` 约束。
+1. 重新启动监控以加载新版 dylib：`python3 run_monitor.py`；启动后会生成结构化事件 `log/dt_monitor.events.jsonl`（每次启动清空）与仅监听目标日志 `log/dingtalk_reply_targets.log`。
+2. 发现目标群：在监控运行的前提下，将 `listenAllGroups` 设为 `true`（或运行 `node listen_at_hook.mjs --all-groups --filter-only`），另开终端运行 `node listen_at_hook.mjs --filter-only`，在目标群 @ 后从输出的 `message_accepted` 行复制 `cid`（群标题也会一并输出）。`listenAllGroups` 下监听不受 `replyTargets` 限制，仍受 `atTargets` 约束。
 3. 填写 `config.jsonc` 的 `replyTargets`：它是监听与回复群的唯一配置来源，每项 `cid` 支持群 cid 或群名称（群名称来自事件里的 `conversationTitle` / `conversation.title/displayTitle`，未取到标题时暂不处理该事件，待标题补全后再处理）；如需只在 @ 指定账号时响应，再填 `atTargets`（被 @ 的账号 openId 或昵称混填，命中任一即可；留空时匹配任意带 @ 元数据的消息）。`selfAccountSenderIds` 填本机登录账号的 senderId，仅用于补全本地 isSelf 消息的发送者身份。知识库与 webhook 配置同样在 `config.jsonc` 中。
 4. 仅生成草稿（不发送）：`node listen_at_hook.mjs --cid <群cid>`；确认草稿内容正常后，用 `node listen_at_hook.mjs --cid <群cid> --send` 自动回复。`replyTargets` 为数组，每项包含 `cid`、`webhookToken`、`webhookSecret`；每个群需要各自的群机器人 webhook（token 绑定单个群），可配置多个群。某项设置 `"selfReply": true` 时改用本机登录账号发送（通过监控副本 `DTMojoMessageService sendTextMessage:withCid:completionHandler:` 接口，经 `/tmp/dingtalk-hook-self-send` 文件队列桥接），此时可不填 `webhookToken`/`webhookSecret`。
-5. 常用选项：`--once` 处理一条后退出；`--from-start` 从事件文件开头读取；`--filter-only` 只筛选不调用 qodercli；`--config <路径>` 指定统一配置文件（默认 `config.jsonc`）；`--cid` 可临时覆盖监听群范围。配置 `onlyLogMatched: true` 时终端日志只显示命中 `replyTargets` 的事件（`replyTargets` 全部为 cid 时启用过滤；含群名称时显示全部事件）。`config.jsonc` 包含密钥，已加入 `.gitignore`。
-6. 知识库更新：白名单 `knowledgeUpdateAllowList`（发送者 ID 或昵称混填，命中任一即可）命中后发送包含“更新知识库”的群消息，系统调用 qodercli 分析消息内容并更新本地 `knowledge.md`（保留 source-id 与格式），回复中显示更新摘要；留空时禁止更新。若该消息是回复/引用另一条消息（如引用机器人的问答回复），hook 会在消息或 `messageContent` 的 `quoteContext` 中输出引用/回复相关属性（quote/reply/refer/origin/original 等），监听器会提取被引用消息原文并作为 `[被回复的消息原文]` 拼入更新材料，使原问题和原回答一起交给 AI 分析；仅提取文字内容，不改变白名单校验。钉钉客户端的引用回复实际以富文本卡片发送（`contentType=1200`，`DTMesssageContentCustomImp`）：当前消息文字位于 `attachments[].extension.replyContent/title`，被引用消息原文位于 `attachments[].extension.sourceMessageModel`（JSON，含 `content.textContent.text`）及 `markdown` 引用预览，监听器均已兼容解析。
-7. 图片识别：hook 在 `messageContent` 中额外提取图片元数据（`filePath`、`url`、`mediaId`、`authMediaId`、`fileName`、`fileType`、宽高、加密图片字段、`attachments` 等，不输出原始图片数据）。钉钉富文本图片消息实际为 `DTMesssageContentCustomImp`（`contentType=3100`），`image_support.mjs` 会解析 `attachments[].extension.payload` / `payloadV2` 中的图片 `mediaId`/`authMediaId` 与宽高；消息文字（如“复制失败”）位于 `attachments[].extension.desc`，监听器会将其作为问题正文而不是只用 `[图片]`。取图顺序：本地 `filePath` → `resource_cache`/`image_res_cache` 的 mediaId MD5 缓存 → `ImageFiles` 中按 mediaId 命名的文件 → 消息时间前后 5 秒内新生成的 `ImageFiles`/`resource_cache/Temp` 图片（要求宽高与消息声明一致）；必要时下载图片直链。校验文件大小（≤20MB）和图片魔数后复制到临时目录，通过 qodercli `--attachment` 交给 Qoder AI 识别（不需要额外 OCR 小工具）。识别文本用于知识库检索和“更新知识库”材料，问答和知识库更新调用也会附带图片；临时图片处理完即清理，`--filter-only` 不下载、不调用模型。图片消息没有正文时按 `[图片]` 处理，仍需满足群与 @ 过滤条件；图片识别结果只作为知识库检索和问答的输入，回答必须引用知识库证据，不会脱离知识库单独做识图描述，知识库无相关依据时返回未找到依据。
+5. 常用选项：`--once` 处理一条后退出；`--from-start` 从事件文件开头读取；`--filter-only` 只筛选不调用 qodercli；`--config <路径>` 指定统一配置文件（默认 `config.jsonc`）；`--cid` 可临时覆盖监听群范围；`--target-log <路径>` 指定仅监听目标日志（默认 `log/dingtalk_reply_targets.log`）。完整主日志仍显示所有会话的原始 `[event]`，监听器只处理命中目标群的消息；`log/dingtalk_reply_targets.log` 只记录监听目标（支持纯数字 cid 和群名称；群名称通过事件中的 `conversationTitle` / `conversation.title/displayTitle` 动态解析）。`config.jsonc` 包含密钥，已加入 `.gitignore`。
+6. 图片识别：hook 在 `messageContent` 中额外提取图片元数据（`filePath`、`url`、`mediaId`、`authMediaId`、`fileName`、`fileType`、宽高、加密图片字段、`attachments` 等，不输出原始图片数据）。钉钉富文本图片消息实际为 `DTMesssageContentCustomImp`（`contentType=3100`），`image_support.mjs` 会解析 `attachments[].extension.payload` / `payloadV2` 中的图片 `mediaId`/`authMediaId` 与宽高；消息文字（如“复制失败”）位于 `attachments[].extension.desc`，监听器会将其作为问题正文而不是只用 `[图片]`。取图顺序：本地 `filePath` → `resource_cache`/`image_res_cache` 的 mediaId MD5 缓存 → `ImageFiles` 中按 mediaId 命名的文件 → 消息时间前后 5 秒内新生成的 `ImageFiles`/`resource_cache/Temp` 图片（要求宽高与消息声明一致）；必要时下载图片直链。校验文件大小（≤20MB）和图片魔数后复制到临时目录，通过 qodercli `--attachment` 交给 Qoder AI 识别（不需要额外 OCR 小工具）。识别文本用于归档和知识库检索，归档与问答调用也会附带图片；临时图片处理完即清理，`--filter-only` 不下载、不调用模型。图片消息没有正文时按 `[图片]` 处理，仍需满足群与 @ 过滤条件；图片识别结果只作为知识库检索和问答的输入，回答必须引用知识库证据，不会脱离知识库单独做识图描述，知识库无相关依据时返回未找到依据。
+
+### 日志文件
+- `log/dingtalk_reply_run.log`：外层 shell 重定向的完整运行日志（监控原始事件 + 监听器输出）；`run_reply.py` 本身不写固定日志文件。
+- `log/dingtalk_reply_targets.log`：仅监听目标日志。`run_monitor.py` 写入命中监听目标的原始 `[event]` 行，`listen_at_hook.mjs` 追加命中目标的 `archive_candidate` / `knowledge_archive` / `message_skipped` / `message_accepted` / `image_resolved` / `draft` / `send_skipped` / `send_submitted` JSON 行；每次启动监控副本时清空。
+- `log/dt_monitor.log`：dylib 原始日志；`log/dt_monitor.child.log`：副本客户端 stderr；`log/dt_monitor.events.jsonl`：监听器消费的结构化事件；`log/dt_monitor.names.jsonl`：发送者 `senderId -> name/mentionId` 缓存；`log/dt_monitor.images.jsonl`：主动下载图片结果（无结果时可能不存在）。
+
+### 自动归档、知识库与回复校验
+- 自动归档：`autoArchive.enabled: true` 时，对 `replyTargets` 群内人工引用回复、含具体技术命令/快捷键或 @ 机器人的消息，先调用 AI 判断是否整理为 FAQ；需要归档时写入在线 QMind 源（`knowledgeMode: "online"`，源标题由 `autoArchive.sourceTitle` 指定，首次自动创建或按 `sourceId` 指定）或本地 `knowledge.md`，去重状态保存在 `.archive-state.json`；不归档且命中 @ 时继续正常问答。
+- 知识库模式：`knowledgeMode: "local"` 读取 `knowledgeFile`；`"online"` 通过 `qmindToken` / `qmindTokenFile` / 环境变量 `QMIND_TOKEN` 及 `notebookId` 实时读取在线知识库。手动“更新知识库”触发和 `knowledgeUpdateAllowList` 配置已移除，仅保留自动归档。
+- 回复校验：发送前仅校验正文格式/长度和疑似密钥，不再拦截破坏性清理命令；当发送者身份解析到 `mentionId` 时通过 `payload.at` 真正 @ 提问者，否则仅正文前缀 `@姓名`。
 
 ## 使用方式
 1. 使用允许调试的测试构建/签名包启动客户端，记录 PID。
