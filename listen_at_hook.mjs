@@ -97,17 +97,15 @@ function textMentionsName(text, name) {
   return new RegExp(`(?:^|[\\s\\u3000])@${escaped}(?=$|[\\s\\u3000,，:：;；。.!！?？)])`, "u").test(text);
 }
 
-function isAtMe(msg, text, selfOpenIds, selfNames, allowTextAtFallback) {
+function isAtMe(msg, text, atTargets, allowTextAtFallback) {
   const entries = mentionEntries(msg?.atOpenIds);
-  if (selfOpenIds.length) {
-    return entries.some(entry => selfOpenIds.includes(entry));
-  }
-  if (entries.length > 0) {
-    if (!selfNames.length) return true;
-    return entries.some(entry => selfNames.some(name => mentionNameMatches(entry, name)));
-  }
-  if (selfNames.length) {
-    if (selfNames.some(name => textMentionsName(text, name))) return true;
+  if (atTargets.length) {
+    if (entries.length > 0) {
+      return entries.some(entry => atTargets.some(target => mentionNameMatches(entry, target)));
+    }
+    if (atTargets.some(target => textMentionsName(text, target))) return true;
+  } else if (entries.length > 0) {
+    return true;
   }
   if (allowTextAtFallback) return /(?:^|[\s\u3000])@[^\s@]/u.test(text);
   return false;
@@ -285,9 +283,8 @@ async function main() {
 
   const listenCids = values.cid?.length ? asStringArray(values.cid, '--cid') : asStringArray(listenerConfig.listenCids, 'listenCids');
   const onlyLogMatched = listenerConfig.onlyLogMatched === true;
-  const selfOpenIds = asStringArray(listenerConfig.selfOpenIds, 'selfOpenIds');
-  const selfSenderIds = asStringArray(listenerConfig.selfSenderIds, 'selfSenderIds');
-  const selfNames = asStringArray(listenerConfig.selfNames, 'selfNames');
+  const atTargets = asStringArray(listenerConfig.atTargets, 'atTargets');
+  const selfAccountSenderIds = asStringArray(listenerConfig.selfAccountSenderIds, 'selfAccountSenderIds');
   const allowTextAtFallback = listenerConfig.allowTextAtFallback === true;
 
   const baseConfig = { ...bot.validateConfig(rawConfig) };
@@ -295,7 +292,12 @@ async function main() {
   if (Array.isArray(baseConfig.replyTargets)) {
     for (const target of baseConfig.replyTargets) {
       const cid = target.cid.trim();
-      replyTargets.set(cid, { cid, webhookToken: target.webhookToken, webhookSecret: target.webhookSecret });
+      replyTargets.set(cid, {
+        cid,
+        selfReply: target.selfReply === true,
+        webhookToken: target.webhookToken,
+        webhookSecret: target.webhookSecret,
+      });
     }
   } else if (typeof baseConfig.replyCid === 'string' && baseConfig.replyCid.trim()) {
     const cid = baseConfig.replyCid.trim();
@@ -348,7 +350,7 @@ async function main() {
       return;
     }
 
-    if (!isAtMe(msg, text, selfOpenIds, selfNames, allowTextAtFallback)) {
+    if (!isAtMe(msg, text, atTargets, allowTextAtFallback)) {
       ignored.add(key);
       return;
     }
@@ -358,8 +360,8 @@ async function main() {
       return;
     }
     let senderId = msg.senderId !== undefined && msg.senderId !== null ? String(msg.senderId) : '';
-    if (msg.isSelf === true && (!senderId || senderId === '0') && selfSenderIds.length) {
-      senderId = selfSenderIds[0];
+    if (msg.isSelf === true && (!senderId || senderId === '0') && selfAccountSenderIds.length) {
+      senderId = selfAccountSenderIds[0];
     }
     const identity = await lookupSenderIdentity(resolve(values.names), senderId);
     let senderName = typeof msg.senderName === 'string' ? msg.senderName.trim() : '';
@@ -463,7 +465,7 @@ async function main() {
         const hasMaterial = !!material.trim() || imageResult.paths.length > 0;
         if (!bot.canUpdateKnowledge(message, effectiveConfig)) {
           reply = '无更新知识库权限，请联系管理员将你的钉钉发送者 ID 或昵称加入白名单。';
-          result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowIds/knowledgeUpdateAllowNames 白名单' };
+          result = { updated: false, denied: true, reason: '不在 knowledgeUpdateAllowList 白名单' };
         } else if (!hasMaterial) {
           reply = '请在“更新知识库”后提供需要更新的内容，或回复/引用一条问答消息。';
           result = { updated: false, reason: '缺少更新内容' };
@@ -521,14 +523,15 @@ async function main() {
           const sendConfig = {
             ...effectiveConfig,
             replyConversationId: cid,
+            selfReply: target.selfReply === true,
             webhookToken: target.webhookToken,
             webhookSecret: target.webhookSecret,
           };
+          sentTexts.push(reply);
+          if (sentTexts.length > 30) sentTexts.shift();
           const sent = await bot.submitReply(
             message, reply, sendConfig, state, statePath, controller.signal, fetch,
           );
-          sentTexts.push(reply);
-          if (sentTexts.length > 30) sentTexts.shift();
           console.log(JSON.stringify({
             type: 'send_submitted', cid, messageId: message.messageId, status: sent.status,
           }));

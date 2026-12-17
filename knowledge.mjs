@@ -1,9 +1,9 @@
 // 本项目的独立知识库问答与钉钉群机器人回复逻辑。
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolve, dirname } from 'node:path';
-import { readFile, writeFile, rename, stat } from 'node:fs/promises';
-import { createHash, createHmac } from 'node:crypto';
+import { readFile, writeFile, rename, stat, mkdir, unlink } from 'node:fs/promises';
+import { resolve, dirname, join } from 'node:path';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 
 const projectDir = dirname(fileURLToPath(import.meta.url));
 const noEvidenceAnswer = '知识库中未找到足够依据。请补充使用的版本、所在红区、完整报错和已尝试的步骤（请勿提供 API Key 等密钥）。';
@@ -52,6 +52,10 @@ export function validateConfig(config) {
       const cid = target.cid.trim();
       if (seen.has(cid)) throw new Error(`replyTargets 中 cid 重复：${cid}`);
       seen.add(cid);
+      if (target.selfReply !== undefined && typeof target.selfReply !== 'boolean') {
+        throw new Error(`replyTargets[${index}]（cid=${cid}）selfReply 必须是布尔值`);
+      }
+      if (target.selfReply === true) return;
       validateWebhookCredentials(target, `replyTargets[${index}]（cid=${cid}）`);
     });
   } else if (typeof config.replyCid === 'string' && config.replyCid.trim()) {
@@ -62,11 +66,10 @@ export function validateConfig(config) {
   for (const flag of ['answerTimeoutMs', 'maxMessageAgeMs']) {
     if (!Number.isSafeInteger(config[flag]) || config[flag] <= 0) throw new Error(`${flag} 必须是正整数`);
   }
-  for (const key of ['knowledgeUpdateAllowIds', 'knowledgeUpdateAllowNames']) {
-    if (config[key] !== undefined && (!Array.isArray(config[key]) ||
-        config[key].some(item => typeof item !== 'string' || !item.trim()))) {
-      throw new Error(`${key} 必须是非空字符串数组`);
-    }
+  const key = 'knowledgeUpdateAllowList';
+  if (config[key] !== undefined && (!Array.isArray(config[key]) ||
+      config[key].some(item => typeof item !== 'string' || !item.trim()))) {
+    throw new Error(`${key} 必须是非空字符串数组`);
   }
   if (typeof config.model !== 'string') throw new Error('model 必须是字符串');
   return config;
@@ -230,12 +233,11 @@ export function extractQuotedMessageText(message, maxLength = 6000) {
 }
 
 export function canUpdateKnowledge(message, config) {
-  const allowIds = Array.isArray(config.knowledgeUpdateAllowIds) ? config.knowledgeUpdateAllowIds : [];
-  const allowNames = Array.isArray(config.knowledgeUpdateAllowNames) ? config.knowledgeUpdateAllowNames : [];
-  if (!allowIds.length && !allowNames.length) return false;
+  const allowList = Array.isArray(config.knowledgeUpdateAllowList) ? config.knowledgeUpdateAllowList : [];
+  if (!allowList.length) return false;
   const senderId = message.senderId === undefined || message.senderId === null ? '' : String(message.senderId).trim();
   const sender = typeof message.sender === 'string' ? message.sender.trim() : '';
-  return (senderId && allowIds.includes(senderId)) || (sender && allowNames.includes(sender));
+  return (senderId && allowList.includes(senderId)) || (sender && allowList.includes(sender));
 }
 
 export function cleanContent(content) {
@@ -835,6 +837,34 @@ async function saveState(state, path) {
   await rename(temp, path);
 }
 
+async function sendSelfText(cid, content, signal) {
+  const dir = process.env.DT_SELF_SEND_DIR || '/tmp/dingtalk-hook-self-send';
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const id = `${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const reqPath = join(dir, `${id}.json`);
+  const tmpPath = join(dir, `${id}.tmp`);
+  const resPath = join(dir, `${id}.result`);
+  await writeFile(tmpPath, JSON.stringify({ cid, text: content }), { mode: 0o600 });
+  await rename(tmpPath, reqPath);
+  const deadline = Date.now() + 30000;
+  try {
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw signal.reason;
+      try {
+        const raw = await readFile(resPath, 'utf8');
+        await unlink(resPath).catch(() => {});
+        try { return JSON.parse(raw); } catch { throw new Error('本机账号发送结果格式异常'); }
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    throw new Error('本机账号发送超时（监控副本未响应，确认服务已启动）');
+  } finally {
+    await unlink(reqPath).catch(() => {});
+  }
+}
+
 export async function submitReply(message, text, config, state, path, signal, request = fetch) {
   if (message.conversationId !== config.replyConversationId || !config.conversationIds.includes(message.conversationId) || !message.messageId) {
     throw new Error('发送目标不在允许范围内');
@@ -847,7 +877,9 @@ export async function submitReply(message, text, config, state, path, signal, re
     ? message.sender.replace(/\s+/gu, ' ').trim().slice(0, 100) : '';
   const senderMentionId = typeof message.senderMentionId === 'string' ? message.senderMentionId.trim() : '';
   const mentionId = senderMentionId && /^[A-Za-z0-9_.@-]+$/.test(senderMentionId) ? senderMentionId : '';
-  const mention = mentionId ? `@${mentionId}\n\n` : (senderLabel ? `@${senderLabel}\n\n` : '');
+  const mention = config.selfReply === true
+    ? (senderLabel ? `@${senderLabel}\n\n` : '')
+    : (mentionId ? `@${mentionId}\n\n` : (senderLabel ? `@${senderLabel}\n\n` : ''));
   const content = validateReply(`${mention}${text}`);
   const payload = { msgtype: 'text', text: { content } };
   if (mentionId) payload.at = { atUserIds: [mentionId], isAtAll: false };
@@ -858,6 +890,16 @@ export async function submitReply(message, text, config, state, path, signal, re
   state[key] = { status: 'pending', at: new Date().toISOString() };
   await saveState(state, path);
   if (signal?.aborted) throw signal.reason;
+  if (config.selfReply === true) {
+    const sent = await sendSelfText(message.conversationId, content, signal);
+    if (!sent || sent.ok !== true) {
+      const reason = typeof sent?.error === 'string' ? sent.error.slice(0, 300) : '未知错误';
+      throw new Error(`本机账号发送失败：${reason}；保留 pending 状态`);
+    }
+    state[key] = { status: 'submitted', at: new Date().toISOString() };
+    await saveState(state, path);
+    return { status: 'submitted', key, result: sent };
+  }
   const url = new URL('https://oapi.dingtalk.com/robot/send');
   url.searchParams.set('access_token', config.webhookToken);
   const timestamp = String(Date.now());

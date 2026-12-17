@@ -1167,9 +1167,110 @@ static void try_install_hooks(void) {
 }
 
 
+static NSString *g_self_send_dir = nil;
+
+static void self_send_write_result(NSString *base, NSDictionary *result) {
+    if (!g_self_send_dir || !base.length) return;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+    if (!data) return;
+    NSString *path = [g_self_send_dir stringByAppendingPathComponent:
+                      [base stringByAppendingPathExtension:@"result"]];
+    [data writeToFile:path options:NSDataWritingAtomic error:nil];
+    log_line(@"[self-send] result %@ %@", base,
+             [result[@"ok"] boolValue] ? @"ok" : (result[@"error"] ?: @"failed"));
+}
+
+static void self_send_handle_file(NSString *path) {
+    NSString *name = [path lastPathComponent];
+    NSString *base = [name stringByDeletingPathExtension];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]]) {
+        self_send_write_result(base, @{@"ok": @NO, @"error": @"发送请求格式异常"});
+        return;
+    }
+    NSString *cid = parsed[@"cid"];
+    NSString *text = parsed[@"text"];
+    if (![cid isKindOfClass:[NSString class]] || !cid.length ||
+        ![text isKindOfClass:[NSString class]] || !text.length) {
+        self_send_write_result(base, @{@"ok": @NO, @"error": @"发送请求缺少 cid 或 text"});
+        return;
+    }
+    log_line(@"[self-send] request cid=%@ len=%lu", clip(cid, 40), (unsigned long)text.length);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class cls = NSClassFromString(@"DTMojoMessageService");
+        SEL sharedSel = NSSelectorFromString(@"sharedService");
+        SEL sendSel = NSSelectorFromString(@"sendTextMessage:withCid:completionHandler:");
+        if (!cls || !class_getClassMethod(cls, sharedSel) || !class_getInstanceMethod(cls, sendSel)) {
+            self_send_write_result(base, @{@"ok": @NO, @"error": @"客户端缺少 sendTextMessage:withCid:completionHandler: 接口"});
+            return;
+        }
+        @try {
+            id svc = ((id (*)(id, SEL))objc_msgSend)((id)cls, sharedSel);
+            if (!svc) {
+                self_send_write_result(base, @{@"ok": @NO, @"error": @"DTMojoMessageService 实例为空"});
+                return;
+            }
+            __block BOOL done = NO;
+            void (^finish)(BOOL, NSString *) = ^(BOOL ok, NSString *error) {
+                if (done) return;
+                done = YES;
+                if (ok) {
+                    self_send_write_result(base, @{@"ok": @YES});
+                } else {
+                    self_send_write_result(base, @{@"ok": @NO, @"error": error ?: @"发送失败"});
+                }
+            };
+            void (^completion)(id, id) = ^(id message, id error) {
+                if (message && (!error || error == (id)[NSNull null])) {
+                    finish(YES, nil);
+                    return;
+                }
+                finish(NO, message ? @"客户端返回发送错误" : @"客户端未返回已发送消息");
+            };
+            ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sendSel, text, cid, [completion copy]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                finish(NO, @"客户端发送回调超时");
+            });
+        } @catch (NSException *ex) {
+            self_send_write_result(base, @{@"ok": @NO, @"error": ex.reason ?: @"发送异常"});
+        }
+    });
+}
+
+static void *self_send_thread(void *arg) {
+    (void)arg;
+    @autoreleasepool {
+        [[NSFileManager defaultManager] createDirectoryAtPath:g_self_send_dir
+                                 withIntermediateDirectories:YES
+                                                  attributes:@{NSFilePosixPermissions: @(0700)}
+                                                       error:nil];
+    }
+    for (;;) {
+        @autoreleasepool {
+            NSArray<NSString *> *names = [[NSFileManager defaultManager]
+                contentsOfDirectoryAtPath:g_self_send_dir error:nil];
+            for (NSString *name in names) {
+                if (![name.pathExtension isEqualToString:@"json"]) continue;
+                self_send_handle_file([g_self_send_dir stringByAppendingPathComponent:name]);
+            }
+        }
+        usleep(100 * 1000);
+    }
+    return NULL;
+}
+
 __attribute__((constructor))
 static void dt_monitor_init(void) {
     log_line(@"[monitor] loaded pid=%d", getpid());
+    const char *sendDir = getenv("DT_SELF_SEND_DIR");
+    g_self_send_dir = @((sendDir && sendDir[0]) ? sendDir : "/tmp/dingtalk-hook-self-send");
+    pthread_t sendThread;
+    if (pthread_create(&sendThread, NULL, self_send_thread, NULL) == 0) {
+        pthread_detach(sendThread);
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         try_install_hooks();
