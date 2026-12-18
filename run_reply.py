@@ -124,6 +124,10 @@ def main():
     monitor = None
     listener = None
     try:
+        try:
+            log_offset = LOG_PATH.stat().st_size
+        except OSError:
+            log_offset = 0
         started_at = time.time()
         print("[*] 启动监控副本 run_monitor.py ...", flush=True)
         monitor = subprocess.Popen(
@@ -142,9 +146,10 @@ def main():
             ready = False
             try:
                 st = LOG_PATH.stat()
-                if st.st_mtime >= started_at:
-                    text = LOG_PATH.read_text(encoding="utf-8", errors="replace")
-                    ready = READY_MARK in text
+                if st.st_mtime >= started_at and st.st_size >= log_offset:
+                    with LOG_PATH.open("r", encoding="utf-8", errors="replace") as f:
+                        f.seek(log_offset)
+                        ready = READY_MARK in f.read()
             except OSError:
                 ready = False
             if ready:

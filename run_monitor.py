@@ -10,9 +10,7 @@ dt_monitor.dylib 并 ad-hoc 重签，然后启动副本。原客户端应用本�
   python3 run_monitor.py --seconds 10    # 运行指定秒数后退出
 """
 import argparse
-import json
 import os
-import re
 import shutil
 import signal
 import struct
@@ -161,180 +159,40 @@ def latest_crash_report(since):
     return best[1] if best else None
 
 
-def load_jsonc(path):
-    text = path.read_text(encoding="utf-8")
-    cleaned = re.sub(
-        r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',
-        lambda m: m.group(0) if m.group(0).startswith('"') else " ",
-        text,
-    )
-    cleaned = re.sub(
-        r'"(?:\\.|[^"\\])*"|,(\s*[}\]])',
-        lambda m: m.group(1) if m.group(1) is not None else m.group(0),
-        cleaned,
-    )
-    return json.loads(cleaned)
-
-
-def target_specs_from_config(path):
-    if not path.exists():
-        return None
-    try:
-        config = load_jsonc(path)
-    except Exception as exc:
-        print(f"[!] 读取目标日志配置失败，目标日志未启用: {exc}", flush=True)
-        return None
-    if not isinstance(config, dict):
-        return None
-    if config.get("listenAllGroups") is True:
-        return {"all": True, "cids": set(), "names": set()}
-    targets = config.get("replyTargets")
-    if not isinstance(targets, list):
-        return None
-    cids = set()
-    names = set()
-    for target in targets:
-        if not isinstance(target, dict):
-            continue
-        cid = target.get("conversation")
-        if not isinstance(cid, str) or not cid.strip():
-            continue
-        cid = cid.strip()
-        if re.fullmatch(r"[0-9:]+", cid):
-            cids.add(cid)
-        else:
-            names.add(cid)
-    if not cids and not names:
-        return None
-    return {"all": False, "cids": cids, "names": names}
-
-
-def update_event_titles(events_path, state):
-    if not events_path or not events_path.exists():
-        return
-    try:
-        size = events_path.stat().st_size
-    except OSError:
-        return
-    if size < state["offset"]:
-        state["offset"] = 0
-        state["partial"] = ""
-    if size <= state["offset"]:
-        return
-    try:
-        with open(events_path, "r", encoding="utf-8", errors="replace") as f:
-            f.seek(state["offset"])
-            chunk = f.read()
-            state["offset"] = f.tell()
-    except OSError:
-        return
-    lines = (state["partial"] + chunk).split("\n")
-    state["partial"] = lines.pop()
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(event, dict):
-            continue
-        cid = event.get("cid")
-        title = event.get("conversationTitle")
-        conv = event.get("conversation")
-        if isinstance(conv, dict):
-            cid = cid or conv.get("conversationId") or conv.get("cid")
-            title = title or conv.get("title") or conv.get("displayTitle")
-        if cid and title:
-            state["titles"][str(cid)] = str(title).strip()
-
-
-def event_line_matches_target(line, specs, titles):
-    if not specs or not line.startswith("[event]"):
-        return False
-    if specs.get("all"):
-        return True
-    title_match = re.search(r'\btitle="([^"]*)"', line)
-    if not title_match:
-        title_match = re.search(
-            r'\btitle=(.*?)(?=\s+(?:newMessages|lastMessage|conversation|index|type|fromRemote|arg|reason)=|$)',
-            line,
-        )
-    if title_match and title_match.group(1).strip() in specs["names"]:
-        return True
-    match = re.search(r'\bcid="?([^\s"]+)', line)
-    cid = match.group(1).rstrip('"') if match else ""
-    if cid in specs["cids"]:
-        return True
-    title = titles.get(cid)
-    return bool(title and title in specs["names"])
-
-
-def tail_log(log_path, proc, seconds, child_log=None, started_at=0.0,
-             target_log_path=None, target_specs=None, events_path=None):
+def tail_log(log_path, proc, seconds, child_log=None, started_at=0.0, start_pos=0):
     print(f"[*] 实时日志: {log_path}", flush=True)
     print("[*] 等待事件；收到消息时会打印 [event] 行。按 Ctrl-C 结束监控。", flush=True)
-    pos = 0
+    pos = start_pos
     start = time.time()
-    title_state = {"offset": 0, "partial": "", "titles": {}}
-    target_log = None
-    target_pending = ""
-    if target_log_path and target_specs:
-        target_log_path.parent.mkdir(parents=True, exist_ok=True)
-        target_log = open(target_log_path, "a", encoding="utf-8")
-    try:
-        while True:
-            if proc.poll() is not None:
-                rc = proc.returncode
-                if rc < 0:
-                    print(f"[!] 监控副本已崩溃，exit={rc} (signal {-rc})", flush=True)
-                    crash = latest_crash_report(started_at)
-                    if crash:
-                        print(f"[!] 崩溃报告: {crash}", flush=True)
-                else:
-                    print(f"[!] 监控副本已退出，exit={rc}", flush=True)
-                if child_log and child_log.exists() and child_log.stat().st_size > 0:
-                    try:
-                        lines = child_log.read_text(encoding="utf-8", errors="replace").splitlines()
-                        print("[*] 客户端输出(最后 15 行):", flush=True)
-                        for line in lines[-15:]:
-                            print("    " + line, flush=True)
-                    except OSError:
-                        pass
-                break
-            if events_path:
-                update_event_titles(events_path, title_state)
-            if os.path.exists(log_path):
-                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                    f.seek(pos)
-                    chunk = f.read()
-                    pos = f.tell()
-                if chunk:
-                    if target_log and target_specs:
-                        if events_path:
-                            update_event_titles(events_path, title_state)
-                        lines = (target_pending + chunk).splitlines(keepends=True)
-                        if lines and not lines[-1].endswith("\n"):
-                            target_pending = lines.pop()
-                        else:
-                            target_pending = ""
-                        target_lines = [
-                            line for line in lines
-                            if event_line_matches_target(line, target_specs, title_state["titles"])
-                        ]
-                        if target_lines:
-                            target_log.write("".join(target_lines))
-                            target_log.flush()
-                if chunk:
-                    print(chunk, end="" if chunk.endswith("\n") else "\n", flush=True)
-            if seconds > 0 and time.time() - start >= seconds:
-                break
-            time.sleep(0.2)
-    finally:
-        if target_log is not None:
-            if target_pending:
-                target_log.write(target_pending)
-                target_log.flush()
-            target_log.close()
-    return
+    while True:
+        if proc.poll() is not None:
+            rc = proc.returncode
+            if rc < 0:
+                print(f"[!] 监控副本已崩溃，exit={rc} (signal {-rc})", flush=True)
+                crash = latest_crash_report(started_at)
+                if crash:
+                    print(f"[!] 崩溃报告: {crash}", flush=True)
+            else:
+                print(f"[!] 监控副本已退出，exit={rc}", flush=True)
+            if child_log and child_log.exists() and child_log.stat().st_size > 0:
+                try:
+                    lines = child_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                    print("[*] 客户端输出(最后 15 行):", flush=True)
+                    for line in lines[-15:]:
+                        print("    " + line, flush=True)
+                except OSError:
+                    pass
+            break
+        if os.path.exists(log_path):
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+            if chunk:
+                print(chunk, end="" if chunk.endswith("\n") else "\n", flush=True)
+        if seconds > 0 and time.time() - start >= seconds:
+            break
+        time.sleep(0.2)
 
 
 def main():
@@ -347,14 +205,9 @@ def main():
     parser.add_argument("--events", default=str(log_dir / "dt_monitor.events.jsonl"), help="结构化事件 JSONL 输出路径")
     parser.add_argument("--names", default=str(log_dir / "dt_monitor.names.jsonl"), help="发送者昵称解析结果 JSONL 输出路径")
     parser.add_argument("--images", default=str(log_dir / "dt_monitor.images.jsonl"), help="主动下载图片结果 JSONL 输出路径")
-    parser.add_argument("--target-log", default=str(log_dir / "dingtalk_reply_targets.log"), help="仅监听目标会话日志输出路径")
-    parser.add_argument("--config", default=str(HERE / "config.jsonc"), help="读取 replyTargets 的配置文件")
     parser.add_argument("--keep-copy", action="store_true", help="退出后保留临时副本")
     parser.add_argument("-y", "--yes", action="store_true", help="检测到上一次运行时直接结束，不再询问")
     args = parser.parse_args()
-    config_path = Path(args.config)
-    target_specs = target_specs_from_config(config_path)
-    target_log_path = Path(args.target_log)
 
     app_path = Path(args.app)
     if not (app_path / "Contents/MacOS/DingTalk").exists():
@@ -402,26 +255,17 @@ def main():
 
         log_path = Path(args.log)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        if log_path.exists():
-            log_path.unlink()
+        start_pos = log_path.stat().st_size if log_path.exists() else 0
         events_path = Path(args.events)
-        if events_path.exists():
-            events_path.unlink()
+        events_path.parent.mkdir(parents=True, exist_ok=True)
         names_path = Path(args.names)
-        if names_path.exists():
-            names_path.unlink()
+        names_path.parent.mkdir(parents=True, exist_ok=True)
         images_path = Path(args.images)
-        if images_path.exists():
-            images_path.unlink()
-        target_log_path.parent.mkdir(parents=True, exist_ok=True)
-        if target_log_path.exists():
-            target_log_path.unlink()
+        images_path.parent.mkdir(parents=True, exist_ok=True)
         child_log = log_path.with_name(log_path.stem + ".child.log")
-        if child_log.exists():
-            child_log.unlink()
 
         started_at = time.time()
-        with open(child_log, "wb") as child_out:
+        with open(child_log, "ab") as child_out:
             proc = subprocess.Popen(
                 [str(copy_exe)],
                 env=env,
@@ -429,14 +273,8 @@ def main():
                 stderr=child_out,
             )
             print(f"[*] 已启动监控副本 pid={proc.pid}", flush=True)
-            if target_specs:
-                targets_desc = "所有会话" if target_specs.get("all") else ", ".join(
-                    sorted(target_specs["cids"]) + sorted(target_specs["names"])
-                )
-                print(f"[*] 目标日志: {target_log_path}（仅记录监听目标：{targets_desc}）", flush=True)
             try:
-                tail_log(str(log_path), proc, args.seconds, child_log=child_log, started_at=started_at,
-                         target_log_path=target_log_path, target_specs=target_specs, events_path=events_path)
+                tail_log(str(log_path), proc, args.seconds, child_log=child_log, started_at=started_at, start_pos=start_pos)
             except KeyboardInterrupt:
                 print("\n[*] 收到中断，结束监控", flush=True)
         return 0

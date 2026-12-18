@@ -896,7 +896,10 @@ static void emit_messages_event(NSString *kind, id cid, id messages, id conversa
             e[@"kind"] = kind ?: @"";
             if (cid) e[@"cid"] = json_safe_value(cid, 0);
             NSDictionary *cd = event_conversation_dict(conversation);
-            if (cd) {
+            NSString *eventCid = e[@"cid"] ? [e[@"cid"] description] : nil;
+            NSString *convCid = cd[@"conversationId"] ? [cd[@"conversationId"] description] : nil;
+            BOOL sameConversation = !cd || !eventCid || !convCid || [eventCid isEqualToString:convCid];
+            if (cd && sameConversation) {
                 e[@"conversation"] = cd;
                 if (!e[@"cid"] && cd[@"conversationId"]) e[@"cid"] = cd[@"conversationId"];
                 NSString *convTitle = cd[@"title"] ?: cd[@"displayTitle"];
